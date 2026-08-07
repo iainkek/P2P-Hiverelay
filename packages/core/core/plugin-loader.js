@@ -41,6 +41,8 @@ const BUILTIN_MAP = {
   // Tier-2 trustless seed verification: signed challenge-response proof that
   // this relay holds a seeded block. Independent — NOT part of any bundle.
   'storage-proof': { module: 'p2p-hiveservices/builtin/storage-proof-service.js', className: 'StorageProofService' },
+  // Authenticated, namespace-agnostic public-core pin/status/proof capability.
+  'opaque-core-availability': { module: 'p2p-hiveservices/builtin/opaque-core-availability-service.js', className: 'OpaqueCoreAvailabilityService' },
   // Content-addressed blind blob store for custody shards (shard:<hash>
   // PUT/GET). M1: engine + surface. Independent — NOT part of any bundle.
   'shard-store': { module: 'p2p-hiveservices/builtin/shard-store/index.js', className: 'ShardStoreService' }
@@ -131,7 +133,12 @@ export class PluginLoader {
 
     let mod
     try {
-      mod = await import(info.module)
+      if (this._builtinDir && info.module.startsWith('p2p-hiveservices/builtin/')) {
+        const relative = info.module.slice('p2p-hiveservices/builtin/'.length)
+        mod = await import(pathToFileURL(join(this._builtinDir, relative)).href)
+      } else {
+        mod = await import(info.module)
+      }
     } catch (err) {
       throw new Error(
         'PluginLoader: builtin "' + name + '" requires p2p-hiveservices to be installed. ' +
