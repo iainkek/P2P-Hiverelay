@@ -216,6 +216,11 @@ export class HiveRelayClient extends EventEmitter {
     // Service RPC state
     this._pendingServiceRequests = new Map() // requestId -> { resolve, reject, timer }
     this._serviceRequestId = 1
+    // The relay sends MSG_CATALOG as soon as the service channel opens. A fast
+    // peer can therefore deliver it before _onRelayConnection has installed
+    // the relay record below. Retain that authenticated early catalog until
+    // registration completes instead of permanently losing capabilities.
+    this._earlyServiceCatalogs = new Map() // relay pubkey -> service catalog
     // Live service-event subscriptions: `${relayPubkey}|${topic}` -> Set<onEvent>.
     // One MSG_SUBSCRIBE per (relay,topic) is sent for the first local listener;
     // MSG_UNSUBSCRIBE when the last one detaches.
@@ -3228,6 +3233,50 @@ export class HiveRelayClient extends EventEmitter {
   // ─── Service RPC ──────────────────────────────────────────────────
 
   /**
+   * Dial a specific relay by public key and wait for its service channel.
+   *
+   * This is the direct path for relay keys learned out of band (for example
+   * from an invite or pinned fleet). It does not depend on shared-topic
+   * discovery having already populated `relays`.
+   */
+  async connectRelay (pubkeyHex, opts = {}) {
+    this._ensureStarted()
+    const relayPubkey = String(pubkeyHex || '').toLowerCase()
+    if (!/^[0-9a-f]{64}$/.test(relayPubkey)) {
+      throw new Error('connectRelay: pubkeyHex must be 64-char hex')
+    }
+    if (this.relays.get(relayPubkey)?.channels?.service) return true
+
+    const timeoutMs = Number.isFinite(opts.timeoutMs) && opts.timeoutMs >= 0
+      ? opts.timeoutMs
+      : 20_000
+
+    try {
+      this.swarm.joinPeer(b4a.from(relayPubkey, 'hex'))
+      Promise.resolve(this.swarm.flush()).catch(() => {})
+    } catch (_) {
+      // joinPeer is idempotent; a network/destroy race is reported by timeout.
+    }
+
+    return new Promise((resolve) => {
+      let settled = false
+      const done = (connected) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        this.off('service-channel-open', onOpen)
+        resolve(connected)
+      }
+      const onOpen = ({ relay } = {}) => {
+        if (relay === relayPubkey) done(true)
+      }
+      const timer = setTimeout(() => done(false), timeoutMs)
+      this.on('service-channel-open', onOpen)
+      if (this.relays.get(relayPubkey)?.channels?.service) done(true)
+    })
+  }
+
+  /**
    * Call a remote service on a relay node.
    *
    *   const result = await client.callService('identity', 'whoami')
@@ -3798,13 +3847,15 @@ export class HiveRelayClient extends EventEmitter {
 
     if (!channels.seed && !channels.circuit && !channels.service) return
 
-    this.relays.set(pubkeyHex, {
+    const relayRecord = {
       conn,
       info,
       channels,
       connectedAt: Date.now(),
       lastSeen: Date.now()
-    })
+    }
+    this.relays.set(pubkeyHex, relayRecord)
+    this._applyEarlyServiceCatalog(pubkeyHex, relayRecord)
 
     if (!this._relayScores.has(pubkeyHex)) {
       this._relayScores.set(pubkeyHex, {
@@ -3818,6 +3869,7 @@ export class HiveRelayClient extends EventEmitter {
 
     conn.on('close', () => {
       this.relays.delete(pubkeyHex)
+      this._earlyServiceCatalogs.delete(pubkeyHex)
       this.reservations.delete(pubkeyHex)
       const closeScores = this._relayScores.get(pubkeyHex)
       if (closeScores) closeScores.failures++
@@ -3829,6 +3881,7 @@ export class HiveRelayClient extends EventEmitter {
 
     conn.on('error', () => {
       this.relays.delete(pubkeyHex)
+      this._earlyServiceCatalogs.delete(pubkeyHex)
       const errorScores = this._relayScores.get(pubkeyHex)
       if (errorScores) errorScores.failures++
     })
@@ -4041,8 +4094,10 @@ export class HiveRelayClient extends EventEmitter {
       }
     } else if (msg.type === 0) { // MSG_CATALOG
       const relay3 = this.relays.get(relayPubkey)
-      if (relay3) relay3.serviceCatalog = msg.services || []
-      this.emit('service-catalog', { relay: relayPubkey, services: msg.services })
+      const services = msg.services || []
+      if (relay3) relay3.serviceCatalog = services
+      else this._earlyServiceCatalogs.set(relayPubkey, services)
+      this.emit('service-catalog', { relay: relayPubkey, services })
     } else if (msg.type === 7) { // MSG_APP_CATALOG
       const relay2 = this.relays.get(relayPubkey)
       if (relay2) relay2.seededApps = msg.apps || []
@@ -4065,6 +4120,13 @@ export class HiveRelayClient extends EventEmitter {
       this.emit('app-catalog-delta', { relay: relayPubkey, added, removed, apps })
       this.emit('app-catalog', { relay: relayPubkey, apps, added, removed, delta: true })
     }
+  }
+
+  _applyEarlyServiceCatalog (relayPubkey, relay = this.relays.get(relayPubkey)) {
+    if (!relay || !this._earlyServiceCatalogs.has(relayPubkey)) return false
+    relay.serviceCatalog = this._earlyServiceCatalogs.get(relayPubkey)
+    this._earlyServiceCatalogs.delete(relayPubkey)
+    return true
   }
 
   _serializeForSigning (msg) {
@@ -4284,6 +4346,7 @@ export class HiveRelayClient extends EventEmitter {
     }
     this._pendingServiceRequests.clear()
     this._serviceSubscriptions.clear()
+    this._earlyServiceCatalogs.clear()
 
     // Stop registry
     if (this._registry) {

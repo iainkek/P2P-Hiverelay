@@ -45,6 +45,7 @@ function fakeServiceChannel () {
 test('HiveRelayClient - service RPC state initialized', (t) => {
   const client = new HiveRelayClient({ swarm: mockSwarm(), store: mockStore() })
   t.ok(client._pendingServiceRequests instanceof Map)
+  t.ok(client._earlyServiceCatalogs instanceof Map)
   t.is(client._serviceRequestId, 1)
 })
 
@@ -195,6 +196,21 @@ test('_onServiceMessage - emits service-catalog on MSG_CATALOG', (t) => {
   t.ok(received)
   t.is(received.relay, pubkey)
   t.is(received.services[0].name, 'identity')
+})
+
+test('_onServiceMessage - preserves a catalog that beats relay registration', (t) => {
+  const client = makeClient()
+  const pubkey = randomBytes(32).toString('hex')
+  const services = [{ name: 'outboxlog', capabilities: ['append', 'directory'] }]
+
+  client._onServiceMessage(pubkey, { type: 0, services })
+  t.alike(client._earlyServiceCatalogs.get(pubkey), services, 'early authenticated catalog is retained')
+
+  const relay = { conn: {}, channels: {}, connectedAt: Date.now(), lastSeen: Date.now() }
+  client.relays.set(pubkey, relay)
+  t.is(client._applyEarlyServiceCatalog(pubkey, relay), true)
+  t.alike(client.getServiceCatalog()[pubkey], services, 'catalog is visible after relay registration')
+  t.absent(client._earlyServiceCatalogs.has(pubkey), 'one-shot buffer is consumed')
 })
 
 test('_onServiceMessage - applies app catalog deltas to relay cache', (t) => {
