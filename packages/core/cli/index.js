@@ -19,7 +19,7 @@ import goodbye from 'graceful-goodbye'
 import { RelayNode } from '../core/relay-node/index.js'
 import { createLogger } from '../core/logger.js'
 import { isValidHexKey } from '../core/constants.js'
-import { loadConfig, saveConfig, ensureDirs, CONFIG_PATH, deriveTokenFromSeed, applyOutboxlogNamespaceEnv } from '../config/loader.js'
+import { loadConfig, saveConfig, ensureDirs, CONFIG_PATH, deriveTokenFromSeed, applyOutboxlogNamespaceEnv, applyServicesEnv } from '../config/loader.js'
 import b4a from 'b4a'
 import { existsSync, mkdirSync, cpSync, readFileSync } from 'fs'
 import { join, dirname } from 'path'
@@ -450,6 +450,11 @@ async function start () {
     process.env.HIVERELAY_OUTBOXLOG_NAMESPACE,
     hasPersistedOutboxlogNamespace()
   )
+
+  // Container deployments select optional service plugins declaratively.
+  // This matches the Bare/Pear entrypoint's HIVERELAY_* service flags and
+  // additionally supports a compact comma-separated plugin list.
+  applyServicesEnv(cliOverrides, process.env)
 
   const config = loadConfig(cliOverrides)
 

@@ -70,6 +70,50 @@ export function applyOutboxlogNamespaceEnv (cliOverrides = {}, rawEnvValue, hasP
 }
 
 /**
+ * Apply container-friendly service selection to CLI overrides.
+ *
+ * The Bare/Pear entrypoint has long supported HIVERELAY_POKER and the other
+ * one-service flags. The Node/Docker entrypoint also accepts the more useful
+ * comma-separated HIVERELAY_PLUGINS list. Keeping this translation here makes
+ * the two launch paths converge on the same config.plugins contract instead
+ * of teaching RelayNode about process.env.
+ *
+ * An explicitly configured environment is authoritative for that process,
+ * just like --storage or --dht-relay-ws. With no selected services this is a
+ * no-op, preserving Core-only as the default.
+ */
+export function applyServicesEnv (cliOverrides = {}, env = {}) {
+  const selected = []
+  const rawPlugins = typeof env.HIVERELAY_PLUGINS === 'string'
+    ? env.HIVERELAY_PLUGINS.split(',')
+    : []
+
+  for (const raw of rawPlugins) {
+    const name = String(raw).trim()
+    if (name) selected.push(name)
+  }
+
+  const serviceFlags = {
+    HIVERELAY_POKER: 'poker',
+    HIVERELAY_OUTBOXLOG: 'outboxlog',
+    HIVERELAY_NOTIFY: 'notify',
+    HIVERELAY_STORAGE_PROOF: 'storage-proof',
+    HIVERELAY_OPAQUE_CORE_AVAILABILITY: 'opaque-core-availability'
+  }
+  for (const [flag, name] of Object.entries(serviceFlags)) {
+    const value = String(env[flag] || '').trim().toLowerCase()
+    if (value === '1' || value === 'true') selected.push(name)
+  }
+
+  if (selected.length === 0) return cliOverrides
+
+  const configured = Array.isArray(cliOverrides.plugins) ? cliOverrides.plugins : []
+  cliOverrides.plugins = [...new Set([...configured, ...selected])]
+  cliOverrides.enableServices = true
+  return cliOverrides
+}
+
+/**
  * Load config: defaults < config.json < CLI overrides
  */
 export function loadConfig (cliOverrides = {}) {
