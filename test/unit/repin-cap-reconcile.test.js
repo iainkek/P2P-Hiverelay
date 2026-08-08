@@ -42,13 +42,14 @@ function fakeDrive () {
   }
 }
 
-function fakeEntry ({ maxStorage = null, anchored = false, drive = fakeDrive() } = {}) {
+function fakeEntry ({ maxStorage = null, durability = 0, anchored = false, drive = fakeDrive() } = {}) {
   return {
     drive,
     discoveryKey: drive.discoveryKey,
     startedAt: Date.now(),
     type: 'app',
     maxStorage,
+    durability,
     anchored,
     _replicating: false
   }
@@ -253,6 +254,47 @@ test('reconcile: invalid opts.maxStorage (NaN, negative, zero) treated as no-op 
 
   t.is(events.length, 0, 'invalid caps yield no events (treated as null)')
   t.is(replicateCalls, 0)
+})
+
+test('reconcile: durability raised on re-pin is persisted and retriggers replication', async (t) => {
+  const node = fakeNode()
+  const lifecycle = new AppLifecycle(node)
+  const appKey = 'a'.repeat(64)
+  node.appRegistry.set(appKey, { type: 'app', durability: 0 })
+  const entry = node.appRegistry.get(appKey)
+  entry.drive = fakeDrive()
+
+  const events = []
+  lifecycle.on('seed-durability-raised', event => events.push(event))
+  let replicateArgs = null
+  let resolveReplicate
+  const replicated = new Promise(resolve => { resolveReplicate = resolve })
+  lifecycle._eagerReplicate = async (key, drive, opts, meta) => {
+    replicateArgs = { key, drive, opts, meta }
+    resolveReplicate()
+  }
+
+  lifecycle._reconcileSeedOptsOnRepin(appKey, entry, { durability: 1 })
+  await replicated
+
+  t.is(entry.durability, 1, 'entry upgraded to archive durability')
+  t.is(node.appRegistry.get(appKey).durability, 1, 'registry stores archive durability')
+  t.is(events.length, 1, 'durability upgrade event emitted')
+  t.is(replicateArgs.opts.durability, 1, 'replication receives upgraded durability')
+  t.is(replicateArgs.meta.source, 'repin-durability-raised', 'replication source identifies durability upgrade')
+})
+
+test('reconcile: durability cannot be downgraded by a later standard re-pin', (t) => {
+  const node = fakeNode()
+  const lifecycle = new AppLifecycle(node)
+  let replicateCalls = 0
+  lifecycle._eagerReplicate = async () => { replicateCalls++ }
+
+  const entry = fakeEntry({ durability: 1 })
+  lifecycle._reconcileSeedOptsOnRepin('b'.repeat(64), entry, { durability: 0 })
+
+  t.is(entry.durability, 1, 'archive durability remains intact')
+  t.is(replicateCalls, 0, 'no redundant replication for a downgrade request')
 })
 
 test('AppRegistry: maxStorage round-trips through normalize + entries iteration', (t) => {

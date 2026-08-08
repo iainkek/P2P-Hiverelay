@@ -86,6 +86,17 @@ export class AppLifecycle extends EventEmitter {
           contentVersion: entry.contentVersion,
           retainUntil: entry.retainUntil,
           shardIds: entry.shardIds || null,
+          // Durability is part of the relay's persisted custody promise.
+          // Omitting it here silently downgraded archive pins to standard
+          // pins whenever the relay restarted.
+          durability: Number.isFinite(entry.durability) && entry.durability > 0
+            ? Math.floor(entry.durability)
+            : 0,
+          publisherPubkey: entry.publisherPubkey || null,
+          revocable: entry.revocable !== false,
+          unseedFreezeMs: Number.isFinite(entry.unseedFreezeMs) && entry.unseedFreezeMs > 0
+            ? Math.floor(entry.unseedFreezeMs)
+            : 0,
           // v0.8.12: pass persisted maxStorage through to the reseed so
           // the size-check fires on startup too. Null for older entries
           // that predate cap persistence — the size-check is skipped in
@@ -739,6 +750,14 @@ export class AppLifecycle extends EventEmitter {
     const node = this.node
     if (!existing) return
 
+    const newDurability = Number.isFinite(newOpts.durability) && newOpts.durability > 0
+      ? Math.floor(newOpts.durability)
+      : 0
+    const oldDurability = Number.isFinite(existing.durability) && existing.durability > 0
+      ? Math.floor(existing.durability)
+      : 0
+    const durabilityRaised = newDurability > oldDurability
+
     const newCap = Number.isFinite(newOpts.maxStorage) && newOpts.maxStorage > 0
       ? Math.floor(newOpts.maxStorage)
       : null
@@ -746,11 +765,26 @@ export class AppLifecycle extends EventEmitter {
       ? Math.floor(existing.maxStorage)
       : null
 
-    // No cap declared on either side — no change to honor.
-    if (newCap === null && oldCap === null) return
+    // Archive durability is monotonic on re-pin. A publisher/operator can
+    // strengthen an existing pin without first unseeding it, but an omitted
+    // or lower value must never weaken the promise already on disk.
+    if (durabilityRaised) {
+      existing.durability = newDurability
+      if (node.appRegistry && typeof node.appRegistry.update === 'function') {
+        try { node.appRegistry.update(appKeyHex, { durability: newDurability }) } catch (_) {}
+      }
+      this.emit('seed-durability-raised', {
+        appKey: appKeyHex,
+        oldDurability,
+        newDurability,
+        hint: 'Durability raised on re-pin; retriggering replication.'
+      })
+    }
 
-    // Cap unchanged — no-op.
-    if (newCap === oldCap) return
+    const capChanged = newCap !== oldCap
+
+    // No cap or durability change to honor.
+    if (!capChanged && !durabilityRaised) return
 
     // Cap lowered — emit warning, keep the prior (higher) cap. We don't
     // honor shrinking on re-pin because the publisher already accepted
@@ -765,27 +799,30 @@ export class AppLifecycle extends EventEmitter {
         newCap,
         hint: 'Lowering maxStorage on already-seeded content is not honored on re-pin; relay keeps the higher prior cap. Unseed first if you want to reduce.'
       })
-      return
+      if (!durabilityRaised) return
     }
 
     // Cap raised (or newly declared where it was previously absent).
     //
     // Update entry's stored cap so future re-pin comparisons work, and
     // so the periodic repair monitor / catalog reflect the new value.
-    existing.maxStorage = newCap
-    if (node.appRegistry && typeof node.appRegistry.update === 'function') {
-      try { node.appRegistry.update(appKeyHex, { maxStorage: newCap }) } catch (_) {}
-    }
+    const capRaised = capChanged && (oldCap === null || newCap === null || newCap > oldCap)
+    if (capRaised) {
+      existing.maxStorage = newCap
+      if (node.appRegistry && typeof node.appRegistry.update === 'function') {
+        try { node.appRegistry.update(appKeyHex, { maxStorage: newCap }) } catch (_) {}
+      }
 
-    this.emit('seed-cap-raised', {
-      appKey: appKeyHex,
-      oldCap,
-      newCap,
-      anchored: existing.anchored === true,
-      hint: oldCap === null
-        ? 'Cap declared for previously-uncapped entry; retriggering replication under new cap.'
-        : 'Cap raised; retriggering replication to drain blocks the prior cap blocked.'
-    })
+      this.emit('seed-cap-raised', {
+        appKey: appKeyHex,
+        oldCap,
+        newCap,
+        anchored: existing.anchored === true,
+        hint: oldCap === null
+          ? 'Cap declared for previously-uncapped entry; retriggering replication under new cap.'
+          : 'Cap raised; retriggering replication to drain blocks the prior cap blocked.'
+      })
+    }
 
     // Already replicating from a prior call — let it finish. The entry's
     // maxStorage was updated above, so the periodic repair monitor (which
@@ -800,7 +837,12 @@ export class AppLifecycle extends EventEmitter {
 
     existing._replicating = true
     const scope = node && node._scope
-    const promise = this._eagerReplicate(appKeyHex, drive, { ...newOpts, maxStorage: newCap }, { source: 'repin-cap-raised' })
+    const source = capRaised ? 'repin-cap-raised' : 'repin-durability-raised'
+    const promise = this._eagerReplicate(appKeyHex, drive, {
+      ...newOpts,
+      maxStorage: capRaised ? newCap : oldCap,
+      durability: durabilityRaised ? newDurability : oldDurability
+    }, { source })
       .catch((err) => {
         // Swallow AbortError silently; surface unexpected errors so
         // observers see them (same shape as _trackEagerReplicate).
