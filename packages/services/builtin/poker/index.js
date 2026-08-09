@@ -67,6 +67,8 @@ import { hashControlOptions, MAX_PRESENCE_VALIDITY_MS, verifySignedLogControl } 
 const DEFAULT_MAX_TABLES = 1024
 const DEFAULT_TABLE_LIFETIME_MS = 24 * 60 * 60 * 1000 // 24h, see seeding-manifest 'session'
 const DEFAULT_TABLE_REAPER_INTERVAL_MS = 5 * 60 * 1000 // every 5 min
+const DEFAULT_MAX_PENDING_WRITER_CLAIMS = 16
+const DEFAULT_WRITER_CLAIM_TTL_MS = 10 * 60 * 1000
 
 export class PokerApp extends ServiceProvider {
   /**
@@ -83,6 +85,8 @@ export class PokerApp extends ServiceProvider {
     this.defaultLifetimeMs = opts.defaultLifetimeMs || DEFAULT_TABLE_LIFETIME_MS
     this.reaperIntervalMs = opts.reaperIntervalMs || DEFAULT_TABLE_REAPER_INTERVAL_MS
     this.maxEntriesPerTable = opts.maxEntriesPerTable || undefined
+    this.maxPendingWriterClaims = opts.maxPendingWriterClaims || DEFAULT_MAX_PENDING_WRITER_CLAIMS
+    this.writerClaimTtlMs = opts.writerClaimTtlMs || DEFAULT_WRITER_CLAIM_TTL_MS
     this._log = opts.log || (() => {})
 
     /** @type {Map<string, {log: SignedLog, options: object, idleAt: ?number, presence: Map}>} */
@@ -99,11 +103,12 @@ export class PokerApp extends ServiceProvider {
   manifest () {
     return {
       name: 'poker',
-      version: '0.3.0',
+      version: '0.3.1',
       description: 'Card-blind signed-log substrate for turn-based games',
       capabilities: [
         'createTable', 'submitEntry', 'getLog', 'getState', 'listTables',
-        'createAuthorized', 'requestWriter', 'grantWriter', 'revokeWriter', 'closeAuthorized',
+        'createAuthorized', 'requestWriter', 'requestWriterClaim', 'getWriterClaims',
+        'grantWriter', 'revokeWriter', 'closeAuthorized',
         'announcePresence', 'getPresence'
       ]
     }
@@ -168,7 +173,8 @@ export class PokerApp extends ServiceProvider {
       idleAt: Date.now() + this.defaultLifetimeMs,
       authority: args.authority ? String(args.authority).toLowerCase() : null,
       controlRevision: Number.isSafeInteger(args.controlRevision) ? args.controlRevision : null,
-      presence: new Map()
+      presence: new Map(),
+      pendingWriterClaims: new Map()
     }
     // Subscribe internally so any successful append resets the idle timer
     // and (optionally) publishes onto the node's pubsub for WS fan-out.
@@ -230,6 +236,63 @@ export class PokerApp extends ServiceProvider {
     if (!checked.ok) return checked
     this._emitControlRequest(record.log.tableKey, checked.control)
     return { ok: true, requested: checked.control.writer }
+  }
+
+  /**
+   * Store and fan out a redacted, guest-signed admission claim. The relay only
+   * verifies the public writer-request capability and bounded envelope shape;
+   * the host remains the authority that verifies the invite-secret proof and
+   * claim signature before granting admission.
+   */
+  requestWriterClaim (args) {
+    if (!args || typeof args !== 'object') return { ok: false, reason: 'bad-control' }
+    const record = this._get(args.tableKey)
+    if (!record) return { ok: false, reason: 'no-such-table' }
+    if (!record.authority) return { ok: false, reason: 'control-unsupported' }
+    const checked = verifySignedLogControl(args.control, {
+      action: 'request', tableKey: record.log.tableKey, revision: 0
+    })
+    if (!checked.ok) return checked
+    const claim = normalizeWriterClaim(args.claim)
+    if (!claim) return { ok: false, reason: 'bad-claim' }
+    if (claim.tableKey !== record.log.tableKey) return { ok: false, reason: 'wrong-claim-table' }
+    if (claim.guestPubkey !== checked.control.writer) return { ok: false, reason: 'claim-writer-mismatch' }
+
+    this._pruneWriterClaims(record)
+    if (!record.pendingWriterClaims.has(claim.guestPubkey) &&
+        record.pendingWriterClaims.size >= this.maxPendingWriterClaims) {
+      return { ok: false, reason: 'claim-mailbox-full' }
+    }
+    const receivedAt = Date.now()
+    record.pendingWriterClaims.set(claim.guestPubkey, { claim, receivedAt })
+    record.idleAt = Date.now() + this.defaultLifetimeMs
+    this._emitWriterClaim(record.log.tableKey, checked.control, claim, receivedAt)
+    return { ok: true, requested: checked.control.writer, receivedAt }
+  }
+
+  /**
+   * Return the bounded pending admission mailbox to the table authority. A
+   * valid create capability proves possession of the table secret without
+   * exposing it or teaching the relay how to verify invite proofs.
+   */
+  getWriterClaims (args) {
+    if (!args || typeof args !== 'object') return { ok: false, reason: 'bad-control' }
+    const record = this._get(args.tableKey)
+    if (!record) return { ok: false, reason: 'no-such-table' }
+    if (!record.authority) return { ok: false, reason: 'control-unsupported' }
+    const checked = verifySignedLogControl(args.control, {
+      action: 'create', tableKey: record.log.tableKey, authority: record.authority, revision: 0
+    })
+    if (!checked.ok) return checked
+    this._pruneWriterClaims(record)
+    return {
+      ok: true,
+      tableKey: record.log.tableKey,
+      claims: [...record.pendingWriterClaims.values()].map(item => ({
+        claim: item.claim,
+        receivedAt: item.receivedAt
+      }))
+    }
   }
 
   revokeWriter (args) {
@@ -412,6 +475,7 @@ export class PokerApp extends ServiceProvider {
       ? record.log.addWriter(checked.control.writer)
       : record.log.removeWriter(checked.control.writer)
     if (!result.ok) return result
+    if (action === 'grant') record.pendingWriterClaims.delete(checked.control.writer)
     record.controlRevision = checked.control.revision
     record.idleAt = Date.now() + this.defaultLifetimeMs
     this._emitControl(record.log.tableKey, { type: action, control: checked.control })
@@ -506,6 +570,21 @@ export class PokerApp extends ServiceProvider {
     }
   }
 
+  _emitWriterClaim (tableKey, control, claim, receivedAt) {
+    if (!this.node || !this.node.router || !this.node.router.pubsub) return
+    try {
+      this.node.router.pubsub.publish('poker/control-request/' + tableKey, {
+        tableKey,
+        type: 'writer-claim',
+        control,
+        claim,
+        receivedAt
+      })
+    } catch (err) {
+      this._log('writer-claim-emit-error', { error: err && err.message })
+    }
+  }
+
   _emitPresence (tableKey, presence) {
     if (!this.node || !this.node.router || !this.node.router.pubsub) return
     try {
@@ -520,6 +599,12 @@ export class PokerApp extends ServiceProvider {
   _prunePresence (record, now = Date.now()) {
     for (const [writer, presence] of record.presence) {
       if (presence.expiresAt < now) record.presence.delete(writer)
+    }
+  }
+
+  _pruneWriterClaims (record, now = Date.now()) {
+    for (const [writer, item] of record.pendingWriterClaims) {
+      if (item.receivedAt + this.writerClaimTtlMs < now) record.pendingWriterClaims.delete(writer)
     }
   }
 
@@ -552,6 +637,30 @@ function normalizeWriters (writers) {
     normalized.add(writer.toLowerCase())
   }
   return [...normalized].sort()
+}
+
+function normalizeWriterClaim (claim) {
+  if (!claim || typeof claim !== 'object' || Array.isArray(claim)) return null
+  const tableKey = String(claim.tableKey || '').toLowerCase()
+  const guestPubkey = String(claim.guestPubkey || '').toLowerCase()
+  const writerCoreKey = String(claim.writerCoreKey || '').toLowerCase()
+  const claimProof = String(claim.claimProof || '').toLowerCase()
+  const sig = String(claim.sig || '').toLowerCase()
+  if (claim.v !== 4 || !/^[0-9a-f]{64}$/.test(tableKey) ||
+      !/^[0-9a-f]{64}$/.test(guestPubkey) || !/^[0-9a-f]{64}$/.test(writerCoreKey) ||
+      !/^[0-9a-f]{64}$/.test(claimProof) || !/^[0-9a-f]{128}$/.test(sig)) return null
+  if (Object.prototype.hasOwnProperty.call(claim, 'claimSecret')) return null
+  const nickname = claim.nickname == null ? null : String(claim.nickname).trim()
+  if (nickname !== null && !/^[A-Za-z0-9 _-]{3,32}$/.test(nickname)) return null
+  return Object.freeze({
+    v: 4,
+    tableKey,
+    guestPubkey,
+    writerCoreKey,
+    ...(nickname === null ? {} : { nickname }),
+    claimProof,
+    sig
+  })
 }
 
 function createFailureReason (err) {
