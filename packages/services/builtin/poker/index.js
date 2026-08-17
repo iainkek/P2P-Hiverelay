@@ -67,6 +67,7 @@ import { hashControlOptions, MAX_PRESENCE_VALIDITY_MS, verifySignedLogControl } 
 const DEFAULT_MAX_TABLES = 1024
 const DEFAULT_TABLE_LIFETIME_MS = 24 * 60 * 60 * 1000 // 24h, see seeding-manifest 'session'
 const DEFAULT_TABLE_REAPER_INTERVAL_MS = 5 * 60 * 1000 // every 5 min
+const MAX_WRITER_CLAIM_BYTES = 2048
 
 export class PokerApp extends ServiceProvider {
   /**
@@ -99,11 +100,11 @@ export class PokerApp extends ServiceProvider {
   manifest () {
     return {
       name: 'poker',
-      version: '0.3.0',
+      version: '0.4.0',
       description: 'Card-blind signed-log substrate for turn-based games',
       capabilities: [
         'createTable', 'submitEntry', 'getLog', 'getState', 'listTables',
-        'createAuthorized', 'requestWriter', 'grantWriter', 'revokeWriter', 'closeAuthorized',
+        'createAuthorized', 'requestWriter', 'requestWriterClaim', 'grantWriter', 'revokeWriter', 'closeAuthorized',
         'announcePresence', 'getPresence'
       ]
     }
@@ -229,6 +230,29 @@ export class PokerApp extends ServiceProvider {
     })
     if (!checked.ok) return checked
     this._emitControlRequest(record.log.tableKey, checked.control)
+    return { ok: true, requested: checked.control.writer }
+  }
+
+  /**
+   * Deliver an invite-gated writer claim to the table authority over the
+   * relay's per-table control-request topic. The relay verifies the normal
+   * writer-possession control, but deliberately treats the claim proof as
+   * opaque: only the host knows the invite secret needed to validate it.
+   */
+  requestWriterClaim (args) {
+    if (!args || typeof args !== 'object') return { ok: false, reason: 'bad-control' }
+    const record = this._get(args.tableKey)
+    if (!record) return { ok: false, reason: 'no-such-table' }
+    if (!record.authority) return { ok: false, reason: 'control-unsupported' }
+    const checked = verifySignedLogControl(args.control, {
+      action: 'request', tableKey: record.log.tableKey, revision: 0
+    })
+    if (!checked.ok) return checked
+    const claim = normalizeWriterClaim(args.claim)
+    if (!claim) return { ok: false, reason: 'bad-claim' }
+    if (claim.tableKey !== record.log.tableKey) return { ok: false, reason: 'claim-table-mismatch' }
+    if (claim.guestPubkey !== checked.control.writer) return { ok: false, reason: 'claim-writer-mismatch' }
+    this._emitControlRequest(record.log.tableKey, checked.control, claim)
     return { ok: true, requested: checked.control.writer }
   }
 
@@ -497,10 +521,15 @@ export class PokerApp extends ServiceProvider {
     }
   }
 
-  _emitControlRequest (tableKey, control) {
+  _emitControlRequest (tableKey, control, claim = null) {
     if (!this.node || !this.node.router || !this.node.router.pubsub) return
     try {
-      this.node.router.pubsub.publish('poker/control-request/' + tableKey, { tableKey, type: 'writer-request', control })
+      this.node.router.pubsub.publish('poker/control-request/' + tableKey, {
+        tableKey,
+        type: claim ? 'writer-claim' : 'writer-request',
+        control,
+        ...(claim ? { claim } : {})
+      })
     } catch (err) {
       this._log('control-request-emit-error', { error: err && err.message })
     }
@@ -552,6 +581,29 @@ function normalizeWriters (writers) {
     normalized.add(writer.toLowerCase())
   }
   return [...normalized].sort()
+}
+
+function normalizeWriterClaim (claim) {
+  if (!claim || typeof claim !== 'object' || Array.isArray(claim)) return null
+  const normalized = {
+    v: claim.v,
+    tableKey: typeof claim.tableKey === 'string' ? claim.tableKey.toLowerCase() : '',
+    guestPubkey: typeof claim.guestPubkey === 'string' ? claim.guestPubkey.toLowerCase() : '',
+    writerCoreKey: typeof claim.writerCoreKey === 'string' ? claim.writerCoreKey.toLowerCase() : '',
+    ...(claim.nickname == null ? {} : { nickname: claim.nickname }),
+    claimProof: typeof claim.claimProof === 'string' ? claim.claimProof.toLowerCase() : '',
+    sig: typeof claim.sig === 'string' ? claim.sig.toLowerCase() : ''
+  }
+  if (normalized.v !== 4) return null
+  if (!/^[0-9a-f]{64}$/.test(normalized.tableKey) ||
+      !/^[0-9a-f]{64}$/.test(normalized.guestPubkey) ||
+      !/^[0-9a-f]{64}$/.test(normalized.writerCoreKey) ||
+      !/^[0-9a-f]{64}$/.test(normalized.claimProof) ||
+      !/^[0-9a-f]{128}$/.test(normalized.sig)) return null
+  if (normalized.nickname !== undefined &&
+      (typeof normalized.nickname !== 'string' || !/^[A-Za-z0-9 _-]{3,32}$/.test(normalized.nickname))) return null
+  if (Buffer.byteLength(JSON.stringify(normalized)) > MAX_WRITER_CLAIM_BYTES) return null
+  return deepFreeze(normalized)
 }
 
 function createFailureReason (err) {

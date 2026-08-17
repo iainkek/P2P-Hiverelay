@@ -26,11 +26,16 @@ const token = fixed32
 
 const node = {
   preencode (state, m) {
-    peerId.preencode(state, m.id)
+    // [HIVERELAY PATCH] HyperDHT lookup results may legitimately omit a
+    // routing-node id (notably while a public-DHT route is still warming).
+    // Upstream's typed-array codec dereferences null.length and used to crash
+    // the entire relay process. Preserve the record with the wire-compatible
+    // empty-id representation instead.
+    peerId.preencode(state, m.id == null ? alloc(0) : m.id)
     ipv4Address.preencode(state, m)
   },
   encode (state, m) {
-    peerId.encode(state, m.id)
+    peerId.encode(state, m.id == null ? alloc(0) : m.id)
     ipv4Address.encode(state, m)
   },
   decode (state) {

@@ -280,10 +280,24 @@ function onQuery (message, query, encoding) {
   }
 
   const onData = (data) => {
-    this._protocol.result.send({
-      id: message.id,
-      data: encode(encoding, data)
-    })
+    // A null routing id is an incomplete intermediate public-DHT result, not
+    // a usable route. Sending it as an empty id keeps the wire decodable but
+    // makes the relayed peer attempt an impossible Noise handshake. Ignore
+    // that intermediate row and let the lookup continue to its usable rows.
+    if (encoding === announcers && (data?.from?.id == null || data?.to?.id == null)) return
+
+    // [HIVERELAY PATCH] Query data is delivered asynchronously, outside the
+    // guarded protocol-handler call stack. A malformed or version-skewed DHT
+    // result must therefore be contained here as well; otherwise an encoding
+    // throw escapes through streamx and terminates the whole relay process.
+    try {
+      this._protocol.result.send({
+        id: message.id,
+        data: encode(encoding, data)
+      })
+    } catch (err) {
+      this._onProxyError(err)
+    }
   }
 
   query

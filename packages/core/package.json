@@ -59,7 +59,8 @@
   },
   "bin": {
     "p2p-hiverelay": "./cli/index.js",
-    "hiverelay": "./cli/index.js"
+    "hiverelay": "./cli/index.js",
+    "hiverelay-dht-relay-ws": "./transports/dht-relay-ws/standalone.js"
   },
   "files": [
     "cli/",

@@ -44,6 +44,16 @@ relay byte-compatible on the wire with the peerit browser bundle (also `0.4.3`).
    dropped — a slow leak on a 24/7 pipe. All per-connection maps are now
    destroyed/closed and cleared.
 
+4. **Public-DHT query result hardening** — `lib/codecs.js` `node` codec and
+   `lib/node-proxy.js` `onQuery`. HyperDHT can return a routing node whose
+   optional `id` is `null` while a public route warms. The upstream typed-array
+   codec read `null.length`, escaping from the asynchronous query callback and
+   crashing the relay process. Null ids now use the protocol's empty-buffer
+   representation, and any other asynchronous result-encoding fault is
+   contained to the offending WebSocket session. Incomplete lookup rows with a
+   null routing id are not forwarded: an empty id is wire-safe but is not a
+   usable Noise route, so the query stays open for subsequent complete rows.
+
 ## Deliberately NOT patched here
 
 - **Ingress backpressure** is bounded at the transport layer, not in the Stream.
@@ -56,5 +66,5 @@ relay byte-compatible on the wire with the peerit browser bundle (also `0.4.3`).
 
 0.4.3 is frozen (upstream is not tracking it for production), so we don't expect
 to bump. If a future bump is needed: re-copy the package's own files, then
-re-apply the three `HIVERELAY PATCH` blocks and re-run
+re-apply the four `HIVERELAY PATCH` blocks and re-run
 `test/integration/dht-relay-ws*.test.js`.

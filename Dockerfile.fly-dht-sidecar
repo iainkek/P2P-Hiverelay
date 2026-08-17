@@ -1,0 +1,13 @@
+FROM registry.fly.io/milkyb-hiverelay-iad@sha256:b002530bfa2b3a0a37f90bb5a26d1bafbac9a1310f38d3b811659d4e154dacc4
+
+# Compatibility transport companion only: reuse the proven v0.24.3 image and
+# overlay the audited byte-pipe implementation. No relay seed, store, services,
+# plugins, or application state are loaded by the entrypoint below.
+COPY --chown=hiverelay:hiverelay packages/core/transports/dht-relay-ws /app/packages/core/transports/dht-relay-ws
+
+ENV HIVERELAY_DHT_RELAY_WS_HOST=0.0.0.0 \
+    HIVERELAY_DHT_RELAY_WS_PORT=8766 \
+    HIVERELAY_DHT_RELAY_WS_TRUST_PROXY=1 \
+    HIVERELAY_DHT_RELAY_WS_READY_TIMEOUT_MS=30000
+
+ENTRYPOINT ["node", "/app/packages/core/transports/dht-relay-ws/standalone.js"]

@@ -10,15 +10,35 @@
 import test from 'brittle'
 import createTestnet from '@hyperswarm/testnet'
 import { WebSocket } from 'ws'
+import b4a from 'b4a'
+import { createRequire } from 'node:module'
 // The npm @hyperswarm/dht-relay dep was retired — the vendored 0.4.3 copy is
 // the single source for both server (DHTRelayWS) and this browser-side client.
 import RelayedDHT from '../../packages/core/transports/dht-relay-ws/vendor/dht-relay/index.js'
 import RelayedStream from '../../packages/core/transports/dht-relay-ws/vendor/dht-relay/ws.js'
 import { DHTRelayWS } from 'p2p-hiverelay/transports/dht-relay-ws/index.js'
+import { DHTRelayWSCompanion } from '../../packages/core/transports/dht-relay-ws/standalone.js'
+
+const require = createRequire(import.meta.url)
+const { encode, decode } = require('compact-encoding')
+const { announcers } = require('../../packages/core/transports/dht-relay-ws/vendor/dht-relay/lib/codecs.js')
 
 function pickPort () {
   return 50000 + Math.floor(Math.random() * 10000)
 }
+
+test('query codec preserves public-DHT routing nodes with a null id', (t) => {
+  const encoded = encode(announcers, {
+    token: Buffer.alloc(32),
+    from: { id: null, host: '127.0.0.1', port: 49_700 },
+    to: { id: null, host: '127.0.0.1', port: 49_701 },
+    peers: []
+  })
+  const decoded = decode(announcers, encoded)
+
+  t.is(decoded.from.id.length, 0, 'null from.id uses the empty-buffer wire representation')
+  t.is(decoded.to.id.length, 0, 'null to.id uses the empty-buffer wire representation')
+})
 
 test('e2e: relayed client completes handshake and ready() through the WS', async (t) => {
   // Critical "the protocol actually works" test. Proves that:
@@ -53,6 +73,37 @@ test('e2e: relayed client completes handshake and ready() through the WS', async
   socket.close()
   // Give the server-side close handler a moment.
   await new Promise(resolve => setTimeout(resolve, 100))
+})
+
+test('e2e: standalone companion uses an identity distinct from the target relay', async (t) => {
+  const testnet = await createTestnet(2, t.teardown)
+  const targetRelayDht = testnet.nodes[0]
+  const port = pickPort()
+  const companion = new DHTRelayWSCompanion({
+    host: '127.0.0.1',
+    port,
+    dhtOptions: { bootstrap: testnet.bootstrap },
+    readyTimeoutMs: 20_000
+  })
+  const status = await companion.start()
+  t.teardown(() => companion.stop())
+
+  t.ok(status.identity, 'companion reports its ephemeral public DHT identity')
+  t.absent(
+    status.identity === b4a.toString(targetRelayDht.defaultKeyPair.publicKey, 'hex'),
+    'companion identity cannot self-dial as the target relay identity'
+  )
+
+  const socket = new WebSocket(`ws://127.0.0.1:${port}`)
+  await new Promise((resolve, reject) => {
+    socket.on('open', resolve)
+    socket.on('error', reject)
+  })
+  const browserDHT = new RelayedDHT(new RelayedStream(true, socket), { custodial: false })
+  await browserDHT.ready()
+  t.is(browserDHT.defaultKeyPair.publicKey.length, 32, 'non-custodial relayed DHT becomes ready through the companion')
+  await browserDHT.destroy()
+  socket.close()
 })
 
 test('e2e: WS server cleanly handles client disconnect mid-session', async (t) => {

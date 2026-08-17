@@ -137,6 +137,51 @@ test('signed-log control: grant, revoke, replay protection, regrant cursor, and 
   t.ok(controlEvents.every(event => event.topic === 'poker/control/' + authority.hex))
 })
 
+test('signed-log control: invite claim mailbox validates and publishes a redacted claim', t => {
+  const authority = keyPair()
+  const host = keyPair()
+  const guest = keyPair()
+  const events = []
+  const app = new PokerApp()
+  app.node = { router: { pubsub: { publish: (topic, event) => events.push({ topic, event }) } } }
+  const options = { purpose: 'p2poker-admission-v1' }
+  const create = signControl(authority, {
+    action: 'create', revision: 0, writers: [host.hex], optionsHash: hashControlOptions(options)
+  })
+  t.ok(app.createAuthorized({ tableKey: authority.hex, writers: [host.hex], options, control: create }).ok)
+  const control = signControl(guest, {
+    action: 'request', tableKey: authority.hex, revision: 0, writer: guest.hex
+  })
+  const claim = {
+    v: 4,
+    tableKey: authority.hex.toUpperCase(),
+    guestPubkey: guest.hex.toUpperCase(),
+    writerCoreKey: keyPair().hex,
+    nickname: 'Guest 2',
+    claimProof: 'ab'.repeat(32),
+    sig: 'cd'.repeat(64)
+  }
+  const result = app.requestWriterClaim({ tableKey: authority.hex, control, claim })
+  t.ok(result.ok, 'authenticated guest claim is accepted for delivery')
+  const event = events.at(-1)
+  t.is(event.topic, 'poker/control-request/' + authority.hex)
+  t.is(event.event.type, 'writer-claim')
+  t.is(event.event.claim.tableKey, authority.hex, 'claim is normalized before publication')
+  t.absent(event.event.claim.claimSecret, 'relay never receives or publishes the invite secret')
+  t.ok(Object.isFrozen(event.event.claim), 'published envelope cannot be mutated through relay references')
+
+  t.is(app.requestWriterClaim({ tableKey: authority.hex, control, claim: { ...claim, tableKey: keyPair().hex } }).reason, 'claim-table-mismatch')
+  t.is(app.requestWriterClaim({ tableKey: authority.hex, control, claim: { ...claim, guestPubkey: keyPair().hex } }).reason, 'claim-writer-mismatch')
+  t.is(app.requestWriterClaim({ tableKey: authority.hex, control, claim: { ...claim, claimProof: 'short' } }).reason, 'bad-claim')
+  t.is(app.requestWriterClaim({ tableKey: authority.hex, control, claim: { ...claim, nickname: 'x'.repeat(33) } }).reason, 'bad-claim')
+
+  const noTable = keyPair()
+  const noTableControl = signControl(guest, {
+    action: 'request', tableKey: noTable.hex, revision: 0, writer: guest.hex
+  })
+  t.is(app.requestWriterClaim({ tableKey: noTable.hex, control: noTableControl, claim: { ...claim, tableKey: noTable.hex } }).reason, 'no-such-table')
+})
+
 test('signed-log control: expired and overlong capabilities fail closed', t => {
   const authority = keyPair()
   const expired = signControl(authority, { action: 'close', revision: 1, issuedAt: 1, expiresAt: 2 })

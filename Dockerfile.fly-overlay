@@ -1,0 +1,7 @@
+FROM registry.fly.io/milkyb-hiverelay-iad@sha256:8556632bd271a66b0a4f309018bf8e5810dd4f389f3924359619509bcfbae5fa
+
+# Keep the proven 0.24.3 runtime and overlay the scoped poker-mailbox and
+# DHT-relay crash-safety fixes only.
+COPY --chown=hiverelay:hiverelay packages/services/builtin/poker/index.js /app/packages/services/builtin/poker/index.js
+COPY --chown=hiverelay:hiverelay packages/core/transports/dht-relay-ws/vendor/dht-relay/lib/codecs.js /app/packages/core/transports/dht-relay-ws/vendor/dht-relay/lib/codecs.js
+COPY --chown=hiverelay:hiverelay packages/core/transports/dht-relay-ws/vendor/dht-relay/lib/node-proxy.js /app/packages/core/transports/dht-relay-ws/vendor/dht-relay/lib/node-proxy.js
