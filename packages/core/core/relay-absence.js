@@ -26,17 +26,24 @@ export const RELAY_ABSENCE_ROTATION_POLICY = 'expired-health-priority-v1'
 export const RELAY_ABSENCE_CLOCK_SKEW_MS = 5_000
 export const RELAY_ABSENCE_MAX_CONFIG_TTL_MS = 7 * 24 * 60 * 60 * 1000
 export const RELAY_ABSENCE_MAX_CATALOGUE_TTL_MS = 30 * 24 * 60 * 60 * 1000
+export const RELAY_ABSENCE_MAX_CATALOGUE_RELAYS = 8
+export const RELAY_ABSENCE_MAX_ARTIFACT_BYTES = 32 * 1024
+export const RELAY_ABSENCE_MAX_ARTIFACT_DEPTH = 12
+export const RELAY_ABSENCE_REPLAY_GUARD_VERSION = 1
+export const RELAY_ABSENCE_MAX_REPLAY_ENTRIES = 256
+
+const RELAY_ABSENCE_MAX_ARTIFACT_NODES = 4096
 
 // Machine-readable downstream vendoring contract. The source commit recorded
 // here is the reviewed v0.24.4-compatible baseline this protocol extends; a
 // downstream consumer must additionally pin the reviewed feature commit.
 export const RELAY_ABSENCE_VERSION_MANIFEST = Object.freeze({
   artifact: 'p2poker-relay-absence',
-  artifactVersion: '1.2.0',
+  artifactVersion: '1.2.1',
   protocolDomain: RELAY_ABSENCE_DOMAIN,
   protocolVersion: RELAY_ABSENCE_PROTOCOL_VERSION,
   hiveRelayPackageVersion: '0.24.4',
-  pokerServiceManifestVersion: '0.4.2',
+  pokerServiceManifestVersion: '0.4.3',
   reviewedBaseCommit: '53a4ceb2941e677ba1195b7f264f20b20a655dc3',
   clientEntry: 'p2p-hiverelay-client/relay-absence.js',
   relayEntry: 'p2p-hiverelay/core/relay-absence-authority.js',
@@ -957,11 +964,9 @@ export function createRotationRequest (fields, opts = {}) {
   })
   if (!removedEvidence) throw new Error('expired removed-relay health evidence required')
   const removeRelayId = removedEvidence.relayId
-  const replacementRelayId = deterministicReplacementRelayId(roster, catalogue, removeRelayId)
-  const replacementHealth = latestVerifiedHealth(relayHealth, replacementRelayId, { now, roster })
-  if (!replacementHealth || replacementHealth.expiresAt < now || !replacementHealth.healthy || !replacementHealth.discoveryCapable) {
-    throw new Error('deterministic replacement is not healthy and discovery-capable')
-  }
+  const replacement = deterministicReplacement(roster, catalogue, removeRelayId, relayHealth, { now })
+  const replacementRelayId = replacement.relayId
+  const replacementHealth = replacement.health
   const nextRelayIds = normalizeRelayIds(roster.relayIds.filter(id => id !== removeRelayId).concat(replacementRelayId))
   validateRosterIndependence(nextRelayIds, catalogue)
   validateReplacementIndependence(replacementRelayId, roster.relayIds.filter(id => id !== removeRelayId), catalogue)
@@ -1065,8 +1070,18 @@ export function normalizeRotationRequest (request, opts = {}) {
       if (computeActiveRelayRosterHash(roster.tableKey, roster.relayIds, catalogue) !== roster.activeRelayRosterHash) {
         throw new Error('active relay roster hash mismatch')
       }
-      if (deterministicReplacementRelayId(roster, catalogue, out.removeRelayId) !== out.replacementRelayId) {
-        throw new Error('non-deterministic replacement')
+      if (Array.isArray(opts.relayHealth)) {
+        const replacement = deterministicReplacement(
+          roster,
+          catalogue,
+          out.removeRelayId,
+          opts.relayHealth,
+          { now }
+        )
+        if (replacement.relayId !== out.replacementRelayId) throw new Error('non-deterministic replacement')
+        if (artifactFingerprint(replacement.health) !== out.replacementHealthFingerprint) {
+          throw new Error('replacement health fingerprint mismatch')
+        }
       }
     }
     validateRosterIndependence(out.nextRelayIds, catalogue)
@@ -1275,11 +1290,26 @@ export function verifyRotationCertificate (certificate, opts = {}) {
 
 /** Bounded, snapshot-able replay guard for terminal certificate consumption. */
 export class RelayAbsenceReplayGuard {
-  constructor (snapshot = {}) {
+  constructor (snapshot, opts = {}) {
+    this.maxEntries = Number.isSafeInteger(opts.maxEntries) && opts.maxEntries > 0
+      ? Math.min(opts.maxEntries, RELAY_ABSENCE_MAX_REPLAY_ENTRIES)
+      : RELAY_ABSENCE_MAX_REPLAY_ENTRIES
     this._used = new Map()
-    for (const entry of Array.isArray(snapshot.used) ? snapshot.used : []) {
-      if (!Array.isArray(entry) || entry.length !== 2) continue
-      try { this._used.set(hexBytes(entry[0], 32, 'fingerprint'), uint(entry[1], 'expiresAt')) } catch {}
+    if (snapshot === undefined) return
+    if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) throw new Error('bad replay guard snapshot')
+    const keys = Object.keys(snapshot)
+    if (keys.length !== 2 || !keys.includes('version') || !keys.includes('used')) {
+      throw new Error('bad replay guard fields')
+    }
+    if (snapshot.version !== RELAY_ABSENCE_REPLAY_GUARD_VERSION) throw new Error('bad replay guard version')
+    if (!Array.isArray(snapshot.used)) throw new Error('bad replay guard entries')
+    if (snapshot.used.length > this.maxEntries) throw new Error('replay guard capacity exceeded')
+    for (const entry of snapshot.used) {
+      if (!Array.isArray(entry) || entry.length !== 2) throw new Error('bad replay guard entry')
+      const fingerprint = hexBytes(entry[0], 32, 'fingerprint')
+      const expiresAt = uint(entry[1], 'expiresAt')
+      if (this._used.has(fingerprint)) throw new Error('duplicate replay guard entry')
+      this._used.set(fingerprint, expiresAt)
     }
   }
 
@@ -1288,6 +1318,7 @@ export class RelayAbsenceReplayGuard {
     expiresAt = uint(expiresAt, 'expiresAt')
     this.prune(now)
     if (this._used.has(fingerprint)) return false
+    if (this._used.size >= this.maxEntries) throw new Error('replay guard capacity exceeded')
     this._used.set(fingerprint, expiresAt)
     return true
   }
@@ -1304,11 +1335,15 @@ export class RelayAbsenceReplayGuard {
   }
 
   snapshot () {
-    return { used: [...this._used.entries()].sort((a, b) => a[0].localeCompare(b[0])) }
+    return {
+      version: RELAY_ABSENCE_REPLAY_GUARD_VERSION,
+      used: [...this._used.entries()].sort((a, b) => a[0].localeCompare(b[0]))
+    }
   }
 }
 
 export function artifactFingerprint (artifact) {
+  assertRelayAbsenceArtifactBounds(artifact)
   return hashRelayAbsenceValue(stripUndefined(artifact))
 }
 
@@ -1375,6 +1410,7 @@ export function hashRelayAbsenceValue (value) {
 }
 
 export function canonicalRelayAbsenceBytes (artifact) {
+  assertRelayAbsenceArtifactBounds(artifact)
   const unsigned = { ...artifact }
   delete unsigned.signature
   delete unsigned.fingerprint
@@ -1456,6 +1492,7 @@ function bootEpochFor (relayHealth, relayId, opts = {}) {
 
 function normalizeCatalogueRelays (relays) {
   if (!Array.isArray(relays) || relays.length < RELAY_ABSENCE_ROSTER_SIZE) throw new Error('catalogue requires at least three relays')
+  if (relays.length > RELAY_ABSENCE_MAX_CATALOGUE_RELAYS) throw new Error('relay catalogue exceeds maximum count')
   const normalized = relays.map((entry, index) => {
     exactObject(entry, ['relayId', 'operatorId', 'failureDomainId', 'rotationPriority'], ['relayId', 'operatorId', 'failureDomainId', 'rotationPriority'], 'catalogue relay ' + index)
     return Object.freeze({
@@ -1495,12 +1532,12 @@ function validateReplacementIndependence (replacementRelayId, survivorRelayIds, 
   if (survivors.some(relay => relay.failureDomainId === replacement.failureDomainId)) throw new Error('replacement failure domain matches surviving roster')
 }
 
-function deterministicReplacementRelayId (roster, catalogue, removeRelayId) {
+function deterministicReplacement (roster, catalogue, removeRelayId, relayHealth, opts = {}) {
   roster = relayRosterTuple(roster)
   removeRelayId = keyHex(removeRelayId, 'removeRelayId')
   if (!roster.relayIds.includes(removeRelayId)) throw new Error('removed relay is not current')
   const survivors = roster.relayIds.filter(relayId => relayId !== removeRelayId)
-  const candidates = catalogue.relays.filter(candidate => {
+  const independent = catalogue.relays.filter(candidate => {
     if (roster.relayIds.includes(candidate.relayId)) return false
     try {
       validateReplacementIndependence(candidate.relayId, survivors, catalogue)
@@ -1508,9 +1545,22 @@ function deterministicReplacementRelayId (roster, catalogue, removeRelayId) {
     } catch {
       return false
     }
-  }).sort((a, b) => b.rotationPriority - a.rotationPriority || a.relayId.localeCompare(b.relayId))
-  if (candidates.length === 0) throw new Error('no deterministic approved replacement')
-  return candidates[0].relayId
+  })
+  if (independent.length === 0) throw new Error('no deterministic approved replacement')
+
+  const now = integerOption(opts.now, Date.now())
+  const reduced = reduceRelayHealth(relayHealth, { now, roster })
+  const candidates = independent.map(candidate => ({
+    candidate,
+    health: reduced.get(candidate.relayId) || null
+  })).filter(({ health }) => {
+    return health && health.expiresAt >= now && health.healthy && health.discoveryCapable
+  }).sort((a, b) => {
+    return b.candidate.rotationPriority - a.candidate.rotationPriority ||
+      a.candidate.relayId.localeCompare(b.candidate.relayId)
+  })
+  if (candidates.length === 0) throw new Error('deterministic replacement is not healthy and discovery-capable')
+  return { relayId: candidates[0].candidate.relayId, health: candidates[0].health }
 }
 
 function priorRosterForRotation (request, catalogue) {
@@ -1584,10 +1634,6 @@ function removalEvidenceStrength (evidence) {
   return 0
 }
 
-function latestVerifiedHealth (relayHealth, relayId, opts = {}) {
-  return reduceRelayHealth(relayHealth, opts).get(relayId) || null
-}
-
 function healthPositionCompare (a, b) {
   if (a.relayBootEpoch !== b.relayBootEpoch) return a.relayBootEpoch - b.relayBootEpoch
   return a.issuedAt - b.issuedAt
@@ -1657,6 +1703,7 @@ function common (artifact, kind) {
 }
 
 function exactObject (value, allowed, required, name) {
+  assertRelayAbsenceArtifactBounds(value)
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(name + ' must be an object')
   const allowedSet = new Set(allowed)
   for (const key of Object.keys(value)) {
@@ -1665,6 +1712,38 @@ function exactObject (value, allowed, required, name) {
   for (const key of required) {
     if (!Object.prototype.hasOwnProperty.call(value, key)) throw new Error(name + ' missing field')
   }
+}
+
+/**
+ * Reject oversized or recursively deep protocol values before normalizers
+ * walk attacker-controlled nested arrays. The service message envelope has a
+ * larger transport cap because it carries RPC metadata; each relay-absence
+ * artifact is intentionally much smaller.
+ */
+export function assertRelayAbsenceArtifactBounds (value, opts = {}) {
+  const maxBytes = Number.isSafeInteger(opts.maxBytes) && opts.maxBytes > 0
+    ? Math.min(opts.maxBytes, RELAY_ABSENCE_MAX_ARTIFACT_BYTES)
+    : RELAY_ABSENCE_MAX_ARTIFACT_BYTES
+  const maxDepth = Number.isSafeInteger(opts.maxDepth) && opts.maxDepth > 0
+    ? Math.min(opts.maxDepth, RELAY_ABSENCE_MAX_ARTIFACT_DEPTH)
+    : RELAY_ABSENCE_MAX_ARTIFACT_DEPTH
+  const stack = [{ value, depth: 1 }]
+  let nodes = 0
+  while (stack.length > 0) {
+    const current = stack.pop()
+    if (current.depth > maxDepth) throw new Error('relay absence artifact exceeds maximum depth')
+    const item = current.value
+    if (!item || typeof item !== 'object') continue
+    nodes++
+    if (nodes > RELAY_ABSENCE_MAX_ARTIFACT_NODES) throw new Error('relay absence artifact exceeds maximum nodes')
+    const values = Array.isArray(item) ? item : Object.values(item)
+    for (const child of values) stack.push({ value: child, depth: current.depth + 1 })
+  }
+  let encoded
+  try { encoded = JSON.stringify(value) } catch { throw new Error('relay absence artifact must be JSON-compatible') }
+  if (encoded === undefined) throw new Error('relay absence artifact must be JSON-compatible')
+  if (b4a.byteLength(encoded) > maxBytes) throw new Error('relay absence artifact exceeds maximum bytes')
+  return true
 }
 
 function keyHex (value, name) {
@@ -1775,6 +1854,7 @@ function reasonFromError (err) {
     ['early absence', 'early-issuance'],
     ['not yet valid', 'not-yet-valid'],
     ['expired', 'expired'],
+    ['replay guard capacity', 'replay-guard-capacity'],
     ['replay', 'replay'],
     ['unknown relay', 'unknown-relay'],
     ['not approved', 'unknown-relay'],

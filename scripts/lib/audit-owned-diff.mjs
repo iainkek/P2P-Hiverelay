@@ -989,6 +989,27 @@ export const AUDIT_OWNED_DIFF_SLICES = Object.freeze([
       'scripts/lib/audit-owned-diff.mjs',
       'test/unit/api-index-proxy.test.js'
     ]
+  },
+  {
+    id: 'p2poker-relay-absence-remediation',
+    title: 'P2Poker relay absence certificate production remediation',
+    files: [
+      'docs/P2POKER-RELAY-ABSENCE-V1.md',
+      'packages/core/core/relay-absence-authority.js',
+      'packages/core/core/relay-absence.js',
+      'packages/core/core/relay-node/bare-relay.js',
+      'packages/core/core/services/registry.js',
+      'packages/services/builtin/poker/README.md',
+      'packages/services/builtin/poker/bare.js',
+      'packages/services/builtin/poker/hand-seed.js',
+      'packages/services/builtin/poker/index.js',
+      'scripts/lib/audit-owned-diff.mjs',
+      'test/bare/index.js',
+      'test/integration/relay-absence-lifecycle.test.js',
+      'test/unit/audit-owned-diff.test.js',
+      'test/unit/relay-absence.test.js',
+      'test/unit/services.test.js'
+    ]
   }
 ])
 

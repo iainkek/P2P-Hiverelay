@@ -297,21 +297,46 @@ test('five relay processes: simultaneous competing replacements lock one success
       'boot 2 rejects its own boot 1 rotation vote before health refresh'
     )
 
+    // Let the original signed request expire before recovering. The durable
+    // lock must retain only its chosen successor, not make the expired request
+    // immortal. Both survivors refresh current health and sign a fresh request
+    // for that same deterministic successor.
+    cluster.now = request.expiresAt + 1
     await setClusterNow(cluster, cluster.now)
-    const refreshed = await refreshHealth(cluster, [0, 1, 4], [0, 1, 2, 3, 4])
-    const currentHealth = [
-      removedHealth,
-      health.find(item => item.relayId === request.replacementRelayId),
-      ...refreshed
-    ]
-    const refreshedApproval = await cluster.processes[0].call('approveRelayRotation', { request })
-    t.ok(refreshedApproval.ok, 'same locked successor can refresh its vote at the authoritative boot')
-    const idempotentApproval = await cluster.processes[1].call('approveRelayRotation', { request })
-    t.is(idempotentApproval.idempotent, true, 'same-boot repeat returns the persisted vote')
+    const refreshed = await refreshHealth(cluster, [0, 1, 3, 4], [0, 1, 2, 3, 4])
+    const currentHealth = [removedHealth, ...refreshed]
+    const staleEvidenceRequest = {
+      ...request,
+      issuedAt: cluster.now,
+      expiresAt: cluster.now + 30_000,
+      nonce: '84'.repeat(32)
+    }
+    t.is(
+      (await cluster.processes[0].call('approveRelayRotation', { request: staleEvidenceRequest })).reason,
+      'fingerprint-mismatch',
+      'locked successor cannot renew against expired replacement health'
+    )
+    const renewedRequest = createRotationRequest({
+      roster: cluster.roster,
+      catalogue: cluster.catalogue,
+      config: cluster.config,
+      relayHealth: currentHealth,
+      nonce: '85'.repeat(32)
+    }, { now: cluster.now })
+    t.is(renewedRequest.replacementRelayId, request.replacementRelayId, 'fresh evidence resolves to the durable successor lock')
+    const refreshedApproval = await cluster.processes[0].call('approveRelayRotation', { request: renewedRequest })
+    t.ok(refreshedApproval.ok, 'restarted survivor signs current same-successor evidence after request TTL')
+    const idempotentApproval = await cluster.processes[1].call('approveRelayRotation', { request: renewedRequest })
+    t.ok(idempotentApproval.ok, 'other survivor renews the same locked successor after request TTL')
+    t.is(
+      (await cluster.processes[0].call('approveRelayRotation', { request })).reason,
+      'active-request-conflict',
+      'delayed expired delivery cannot replace the live renewed request'
+    )
     const certificate = createRotationCertificate(
-      request,
+      renewedRequest,
       removedHealth,
-      currentHealth.find(item => item.relayId === request.replacementRelayId),
+      currentHealth.find(item => item.relayId === renewedRequest.replacementRelayId),
       [refreshedApproval.approval, idempotentApproval.approval],
       {
         now: cluster.now,
@@ -324,7 +349,7 @@ test('five relay processes: simultaneous competing replacements lock one success
     for (const relay of cluster.processes) {
       const applied = await relay.call('applyRelayRotation', { certificate })
       t.ok(applied.ok, 'all processes apply only the locked successor')
-      t.is(applied.roster.activeRelayRosterHash, request.nextActiveRelayRosterHash)
+      t.is(applied.roster.activeRelayRosterHash, renewedRequest.nextActiveRelayRosterHash)
     }
   } finally {
     await destroyCluster(cluster)

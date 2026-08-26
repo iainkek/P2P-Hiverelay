@@ -44,6 +44,7 @@
  */
 
 import { sha256 } from '@noble/hashes/sha2.js'
+import b4a from 'b4a'
 import { verify, proofToHash, toHex, BETA_LEN } from '../vrf/ecvrf.js'
 import { seededShuffle } from '../vrf/sortition.js'
 
@@ -97,12 +98,11 @@ function normalizeHandId (handId) {
 export function handSeedAlpha (tableKey, handId) {
   if (!isHexKey(tableKey)) throw new Error('hand-seed: tableKey must be 64-hex')
   const hid = normalizeHandId(handId)
-  const enc = new TextEncoder()
   const SEP = Uint8Array.of(0x00)
   const digest = sha256(concatBytes(
-    enc.encode(HAND_SEED_DOMAIN), SEP,
+    b4a.from(HAND_SEED_DOMAIN, 'utf8'), SEP,
     hexToBytes(tableKey, 'tableKey'), SEP,
-    enc.encode(hid), SEP
+    b4a.from(hid, 'utf8'), SEP
   ))
   return toHex(digest)
 }

@@ -107,7 +107,7 @@ export class PokerApp extends ServiceProvider {
   manifest () {
     return {
       name: 'poker',
-      version: '0.4.2',
+      version: '0.4.3',
       description: 'Card-blind signed-log substrate for turn-based games',
       capabilities: [
         'createTable', 'submitEntry', 'getLog', 'getState', 'listTables',

@@ -204,7 +204,9 @@ without WS, persistence without the verifier, etc.
 - ✅ Relay-certified absence: signed short-lived leases, restart-safe sequence
      high-water marks and boot epochs, exact 2-of-3 certificates, signed relay
      health, durable activation/removal evidence, approved independent roster
-     rotation, exact downstream gameplay-context binding, and redacted diagnostics
+     rotation and successor locks, strict versioned replay hydration, bounded
+     persisted tables/artifacts, exact downstream gameplay-context binding, and
+     redacted diagnostics
 - ✅ HTTP adapter: list, create, state, log, move
 - ✅ Arbitration: 3 poker dispute types, pluggable verifier
 - ✅ Seeding manifest: `lifetime` hint

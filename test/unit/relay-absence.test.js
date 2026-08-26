@@ -1,28 +1,39 @@
 import test from 'brittle'
 import b4a from 'b4a'
 import sodium from 'sodium-universal'
+import { readFileSync } from 'node:fs'
 import {
   RELAY_ABSENCE_DEFAULT_GRACE_MS,
+  RELAY_ABSENCE_MAX_ARTIFACT_BYTES,
+  RELAY_ABSENCE_MAX_ARTIFACT_DEPTH,
+  RELAY_ABSENCE_MAX_CATALOGUE_RELAYS,
+  RELAY_ABSENCE_REPLAY_GUARD_VERSION,
   RELAY_ABSENCE_VERSION_MANIFEST,
   RelayAbsenceReplayGuard,
+  assertRelayAbsenceArtifactBounds,
   artifactFingerprint,
   createAbsenceCertificate,
   createAbsenceRequest,
   createLivenessLease,
   createRelayHealth,
-  createRotationApproval,
   createRotationCertificate,
   createRotationRequest,
   createSignedAbsenceConfig,
   createSignedRelayCatalogue,
   evaluateRelayQuorum,
   hashRelayAbsenceValue,
+  relayRotationSuccessorFingerprint,
   reduceRelayHealth,
   verifyAbsenceCertificate,
-  verifyRotationCertificate
+  verifyRotationCertificate,
+  verifyRotationRequest
 } from 'p2p-hiverelay-client/relay-absence.js'
 import {
   RELAY_ABSENCE_MAX_LEASE_STREAMS,
+  RELAY_ABSENCE_MAX_RETAINED,
+  RELAY_ABSENCE_MAX_STATE_BYTES,
+  RELAY_ABSENCE_MAX_TABLE_STATE_BYTES,
+  RELAY_ABSENCE_STATE_VERSION,
   RelayAbsenceAuthority,
   createMemoryRelayAbsencePersistence
 } from 'p2p-hiverelay/core/relay-absence-authority.js'
@@ -87,10 +98,62 @@ test('relay absence: every 2-of-3 combination verifies and terminal replay fails
     'another valid signer pair cannot replay the same semantic absence context'
   )
   t.is(RELAY_ABSENCE_VERSION_MANIFEST.reviewedBaseCommit.slice(0, 7), '53a4ceb')
-  t.is(RELAY_ABSENCE_VERSION_MANIFEST.artifactVersion, '1.2.0', 'public manifest identifies the durable removal-evidence revision')
+  t.is(RELAY_ABSENCE_VERSION_MANIFEST.artifactVersion, '1.2.1', 'public manifest identifies the hardened persistence revision')
+  t.is(new PokerApp().manifest().version, RELAY_ABSENCE_VERSION_MANIFEST.pokerServiceManifestVersion, 'public manifest matches the Poker service revision')
   t.ok(RELAY_ABSENCE_VERSION_MANIFEST.wireKinds.includes('relay-activation-proof'))
   t.ok(RELAY_ABSENCE_VERSION_MANIFEST.wireKinds.includes('relay-removal-evidence'))
   await stopAll(f)
+})
+
+test('relay absence replay hydration is strict, versioned, duplicate-safe, and fail-closed', async t => {
+  const fingerprint = 'a1'.repeat(32)
+  const guard = new RelayAbsenceReplayGuard()
+  t.ok(guard.consume(fingerprint, START + 10_000, START))
+  const valid = guard.snapshot()
+  t.is(valid.version, RELAY_ABSENCE_REPLAY_GUARD_VERSION, 'snapshot carries an explicit replay schema version')
+  t.ok(new RelayAbsenceReplayGuard(valid).has(fingerprint, START), 'valid replay state hydrates exactly')
+
+  for (const [name, snapshot, pattern] of [
+    ['partial', { version: RELAY_ABSENCE_REPLAY_GUARD_VERSION }, /fields/],
+    ['unknown field', { ...valid, extra: true }, /fields/],
+    ['unknown version', { ...valid, version: 99 }, /version/],
+    ['malformed entry', { version: RELAY_ABSENCE_REPLAY_GUARD_VERSION, used: [['bad', START + 1]] }, /fingerprint/],
+    ['partial entry', { version: RELAY_ABSENCE_REPLAY_GUARD_VERSION, used: [[fingerprint]] }, /entry/],
+    ['duplicate entry', { version: RELAY_ABSENCE_REPLAY_GUARD_VERSION, used: [[fingerprint, START + 1], [fingerprint, START + 2]] }, /duplicate/]
+  ]) {
+    t.exception(() => new RelayAbsenceReplayGuard(snapshot), pattern, `${name} replay state is rejected`)
+  }
+
+  const f = await fixture({ authorityCount: 1 })
+  await f.authorities[0].stop()
+  const base = f.persistences[0].snapshot()
+  const persistedVariants = [
+    ['partial', { version: RELAY_ABSENCE_REPLAY_GUARD_VERSION }],
+    ['unknown', { ...valid, extra: true }],
+    ['malformed', { version: RELAY_ABSENCE_REPLAY_GUARD_VERSION, used: [['bad', START + 1]] }],
+    ['duplicate', { version: RELAY_ABSENCE_REPLAY_GUARD_VERSION, used: [[fingerprint, START + 1], [fingerprint, START + 2]] }]
+  ]
+  for (const [name, replayGuard] of persistedVariants) {
+    const snapshot = clone(base)
+    snapshot.tables[0].replayGuard = replayGuard
+    resignState(snapshot, f.relays[0])
+    const authority = new RelayAbsenceAuthority({
+      keyPair: f.relays[0],
+      persistence: createMemoryRelayAbsencePersistence(snapshot),
+      now: () => f.clock.now
+    })
+    await t.exception(authority.start(), /replay guard|fingerprint/, `${name} signed replay state cannot partially hydrate`)
+  }
+
+  const legacy = clone(base)
+  legacy.stateVersion = RELAY_ABSENCE_STATE_VERSION - 1
+  resignState(legacy, f.relays[0])
+  const legacyAuthority = new RelayAbsenceAuthority({
+    keyPair: f.relays[0],
+    persistence: createMemoryRelayAbsencePersistence(legacy),
+    now: () => f.clock.now
+  })
+  await t.exception(legacyAuthority.start(), /unsupported relay absence state version/, 'state v1 is rejected instead of guessing a replay migration')
 })
 
 test('relay absence: one signer, duplicates, mixed contexts, substitutions, expiry, and early issuance are rejected', async t => {
@@ -242,23 +305,14 @@ test('relay rotation: surviving 2-of-3 atomically activates an approved independ
     replacementHealthFingerprint: artifactFingerprint(staleReplacementHealth),
     nonce: '66'.repeat(32)
   }
-  const staleApprovals = [0, 1].map(index => createRotationApproval(staleRequest, f.relays[index], {
-    relayBootEpoch: f.authorities[index].bootEpoch
-  }, {
-    now: f.clock.now,
-    roster: f.roster,
-    catalogue: f.catalogue,
-    config: f.config,
-    relayHealth: health
-  }))
-  const staleCertificate = createRotationCertificate(staleRequest, removedHealth, staleReplacementHealth, staleApprovals, {
+  const staleRequestCheck = verifyRotationRequest(staleRequest, {
     now: f.clock.now,
     roster: f.roster,
     catalogue: f.catalogue,
     config: f.config,
     relayHealth: health
   })
-  t.is(staleCertificate.reason, 'stale-roster-epoch', 'replacement health must bind the exact current roster tuple')
+  t.is(staleRequestCheck.reason, 'fingerprint-mismatch', 'request verification uses the authoritative current replacement health')
   const survivors = f.authorities.filter(authority => f.roster.relayIds.includes(authority.relayId) && authority.relayId !== removeRelayId)
   const approvals = []
   for (const authority of survivors) {
@@ -318,6 +372,9 @@ test('relay rotation: unapproved, same-operator, same-domain, removed-signer, an
   t.is((await removed.approveRotation({ request })).reason, 'not-surviving-relay')
 
   const oneSurvivor = f.authorities.find(authority => authority.relayId !== request.removeRelayId && f.roster.relayIds.includes(authority.relayId))
+  const malformed = await oneSurvivor.approveRotation({ request: { tableKey: f.config.tableKey } })
+  t.is(malformed.stage, 'rotation-request', 'malformed RPC requests return a diagnostic instead of throwing')
+  t.absent(malformed.ok, 'malformed rotation input cannot reach dispatch')
   const oneApproval = (await oneSurvivor.approveRotation({ request })).approval
   const otherSurvivor = f.authorities.find(authority => authority !== oneSurvivor && authority.relayId !== request.removeRelayId && f.roster.relayIds.includes(authority.relayId))
   const removedIndex = f.relayIds.indexOf(request.removeRelayId)
@@ -411,6 +468,174 @@ test('relay rotation: unapproved, same-operator, same-domain, removed-signer, an
   const wrongHash = { ...f.roster, activeRelayRosterHash: 'ff'.repeat(32) }
   const wrongTuple = evaluateRelayQuorum({ roster: wrongHash, relayHealth: health, catalogue: f.catalogue, now: f.clock.now })
   t.absent(wrongTuple.ok, 'quorum health cannot bless an unapproved roster hash')
+  await stopAll(f)
+})
+
+test('relay rotation: priority is applied only across current healthy independent standbys with verifier parity', t => {
+  const table = keyPair(101)
+  const relays = [102, 103, 104, 105, 106].map(keyPair)
+  const relayIds = relays.map(keyHex)
+  const catalogue = createSignedRelayCatalogue({
+    catalogueSeq: 0,
+    relays: relays.map((relay, index) => ({
+      relayId: keyHex(relay),
+      operatorId: `priority-operator-${index}`,
+      failureDomainId: `priority-domain-${index}`,
+      rotationPriority: index === 3 ? 1000 : index === 4 ? 900 : 100 - index
+    })),
+    issuedAt: START,
+    expiresAt: START + 1_000_000,
+    nonce: 'b1'.repeat(32)
+  }, table, { now: START })
+  const config = createSignedAbsenceConfig({
+    relayIds: relayIds.slice(0, 3),
+    issuedAt: START,
+    expiresAt: START + 1_000_000,
+    nonce: 'b2'.repeat(32)
+  }, table, catalogue, { now: START })
+  const roster = relayRoster(config)
+  const removed = createRelayHealth({
+    ...roster,
+    relayBootEpoch: 1,
+    issuedAt: START,
+    expiresAt: START + 30_000,
+    nonce: 'b3'.repeat(32)
+  }, relays[2], { now: START })
+  const now = removed.expiresAt + config.rotationGraceMs
+  const health = (index, fields, nonce) => createRelayHealth({
+    ...roster,
+    relayBootEpoch: 1,
+    issuedAt: fields.issuedAt ?? now,
+    expiresAt: fields.expiresAt ?? (now + 30_000),
+    healthy: fields.healthy,
+    discoveryCapable: fields.discoveryCapable,
+    nonce
+  }, relays[index], { now: fields.issuedAt ?? now })
+  const active = [
+    health(0, { healthy: true, discoveryCapable: true }, 'b4'.repeat(32)),
+    health(1, { healthy: true, discoveryCapable: true }, 'b5'.repeat(32))
+  ]
+  const deadHighest = health(3, { healthy: false, discoveryCapable: false }, 'b6'.repeat(32))
+  const healthyLower = health(4, { healthy: true, discoveryCapable: true }, 'b7'.repeat(32))
+  const deadHighestSet = [removed, ...active, deadHighest, healthyLower]
+  const selected = createRotationRequest({
+    roster,
+    catalogue,
+    config,
+    relayHealth: deadHighestSet,
+    nonce: 'b8'.repeat(32)
+  }, { now })
+  t.is(selected.replacementRelayId, relayIds[4], 'a dead higher-priority standby cannot block a healthy lower-priority standby')
+  t.ok(verifyRotationRequest(selected, {
+    now,
+    roster,
+    catalogue,
+    config,
+    relayHealth: deadHighestSet.slice().reverse()
+  }).ok, 'verification independently reproduces health filtering and priority')
+
+  const expiredHighest = health(3, {
+    healthy: true,
+    discoveryCapable: true,
+    issuedAt: now - 30_001,
+    expiresAt: now - 1
+  }, 'b9'.repeat(32))
+  const expiredSelected = createRotationRequest({
+    roster,
+    catalogue,
+    config,
+    relayHealth: [removed, ...active, expiredHighest, healthyLower],
+    nonce: 'ba'.repeat(32)
+  }, { now })
+  t.is(expiredSelected.replacementRelayId, relayIds[4], 'an expired higher-priority standby is not a candidate')
+
+  const healthyHighest = health(3, { healthy: true, discoveryCapable: true }, 'bb'.repeat(32))
+  const priorView = [removed, ...active, healthyHighest, healthyLower]
+  const priorRequest = createRotationRequest({
+    roster,
+    catalogue,
+    config,
+    relayHealth: priorView,
+    nonce: 'bc'.repeat(32)
+  }, { now })
+  t.is(priorRequest.replacementRelayId, relayIds[3], 'highest priority wins when it is current and healthy')
+  t.is(verifyRotationRequest(priorRequest, {
+    now,
+    roster,
+    catalogue,
+    config,
+    relayHealth: deadHighestSet
+  }).reason, 'non-deterministic-replacement', 'a verifier rejects a request derived from a stale healthy view')
+})
+
+test('relay rotation: durable successor lock renews only same-successor current evidence after request TTL and restart', async t => {
+  const f = await fixture({ authorityCount: 4 })
+  const prepared = await prepareRotation(f, 'bd'.repeat(32))
+  const survivorIndex = f.relayIds.findIndex(relayId =>
+    f.roster.relayIds.includes(relayId) && relayId !== prepared.request.removeRelayId
+  )
+  const initial = await f.authorities[survivorIndex].approveRotation({ request: prepared.request })
+  t.ok(initial.ok, 'survivor durably chooses the deterministic successor')
+  const persistence = f.persistences[survivorIndex]
+  const firstBoot = f.authorities[survivorIndex].bootEpoch
+  await f.authorities[survivorIndex].stop()
+
+  f.clock.now = prepared.request.expiresAt + 1
+  let restarted = new RelayAbsenceAuthority({
+    keyPair: f.relays[survivorIndex],
+    persistence,
+    now: () => f.clock.now,
+    healthProbe: healthyProbe,
+    tableMember: tableMemberFor(f)
+  })
+  await restarted.start()
+  t.is(restarted.bootEpoch, firstBoot + 1, 'lock survives a restart after the request TTL')
+  const prunedLock = persistence.snapshot().tables[0].transitionLocks[0][1]
+  t.is(prunedLock.successorFingerprint, relayRotationSuccessorFingerprint(prepared.request), 'stable successor choice remains durable')
+  t.is(prunedLock.request, null, 'restart prunes expired request material independently of the successor lock')
+  t.is(prunedLock.approval, null, 'restart cannot reuse an expired approval')
+  await restarted.stop()
+
+  restarted = new RelayAbsenceAuthority({
+    keyPair: f.relays[survivorIndex],
+    persistence,
+    now: () => f.clock.now,
+    healthProbe: healthyProbe,
+    tableMember: tableMemberFor(f)
+  })
+  await restarted.start()
+  f.authorities[survivorIndex] = restarted
+  const refreshed = await refreshSelectedHealth(f, [0, 1, 3])
+  const currentHealth = [prepared.removedHealth, ...refreshed]
+  const freshRequest = createRotationRequest({
+    roster: f.roster,
+    catalogue: f.catalogue,
+    config: f.config,
+    relayHealth: currentHealth,
+    nonce: 'be'.repeat(32)
+  }, { now: f.clock.now })
+  t.is(freshRequest.replacementRelayId, prepared.request.replacementRelayId, 'fresh evidence resolves to the locked successor')
+
+  const staleEvidenceRequest = {
+    ...freshRequest,
+    replacementHealthFingerprint: prepared.request.replacementHealthFingerprint,
+    nonce: 'bf'.repeat(32)
+  }
+  t.is(
+    (await restarted.approveRotation({ request: staleEvidenceRequest })).reason,
+    'fingerprint-mismatch',
+    'same successor cannot renew against stale replacement evidence'
+  )
+  const renewed = await restarted.approveRotation({ request: freshRequest })
+  t.ok(renewed.ok, 'same successor renews against current authoritative evidence')
+  t.is(renewed.approval.relayBootEpoch, restarted.bootEpoch, 'renewed approval binds the current boot')
+  t.is(
+    (await restarted.approveRotation({ request: prepared.request })).reason,
+    'active-request-conflict',
+    'a delayed expired request cannot replace the live renewed request'
+  )
+  const durable = persistence.snapshot().tables[0].transitionLocks[0][1]
+  t.is(durable.requestFingerprint, artifactFingerprint(freshRequest), 'delayed delivery cannot roll the durable request backward')
   await stopAll(f)
 })
 
@@ -902,7 +1127,7 @@ test('unknown table members and mismatched transport identities cannot consume l
   await stopAll(f)
 })
 
-test('default 4096-stream cap fails closed while the active stream can advance', async t => {
+test('default bounded stream cap fails closed while the active stream can advance', async t => {
   const f = await fixture({ authorityCount: 1 })
   const authority = f.authorities[0]
   const sessionId = 'e4'.repeat(32)
@@ -912,12 +1137,12 @@ test('default 4096-stream cap fails closed while the active stream can advance',
   for (let i = 1; i < RELAY_ABSENCE_MAX_LEASE_STREAMS; i++) {
     record.leaseHighWater.set(`capacity-fixture:${i}`, 0)
   }
-  t.is(record.leaseHighWater.size, 4096, 'default cap is exactly 4096 streams')
+  t.is(record.leaseHighWater.size, RELAY_ABSENCE_MAX_LEASE_STREAMS, 'default cap is explicit and small')
   const rejected = createLeaseFor(f, 0, {
     sessionId: 'e6'.repeat(32),
     nonce: 'e7'.repeat(32)
   })
-  t.is((await authority.acceptLease({ lease: rejected })).reason, 'max-lease-streams', 'stream 4097 is rejected')
+  t.is((await authority.acceptLease({ lease: rejected })).reason, 'max-lease-streams', 'the first stream beyond the cap is rejected')
   const advanced = createLeaseFor(f, 0, {
     sessionId,
     leaseSeq: 1,
@@ -928,6 +1153,143 @@ test('default 4096-stream cap fails closed while the active stream can advance',
     if (key.startsWith('capacity-fixture:')) record.leaseHighWater.delete(key)
   }
   await stopAll(f)
+})
+
+test('relay absence resource bounds accept 3-plus-standby operation and reject exact overflows', async t => {
+  const table = keyPair(120)
+  const relays = Array.from({ length: RELAY_ABSENCE_MAX_CATALOGUE_RELAYS }, (_, index) => keyPair(121 + index))
+  const fields = relays.map((relay, index) => ({
+    relayId: keyHex(relay),
+    operatorId: `bound-operator-${index}`,
+    failureDomainId: `bound-domain-${index}`,
+    rotationPriority: RELAY_ABSENCE_MAX_CATALOGUE_RELAYS - index
+  }))
+  const catalogue = createSignedRelayCatalogue({
+    catalogueSeq: 0,
+    relays: fields,
+    issuedAt: START,
+    expiresAt: START + 1_000_000,
+    nonce: 'c3'.repeat(32)
+  }, table, { now: START })
+  t.is(catalogue.relays.length, RELAY_ABSENCE_MAX_CATALOGUE_RELAYS, 'catalogue accepts the exact hard cap')
+  const config = createSignedAbsenceConfig({
+    relayIds: relays.slice(0, 3).map(keyHex),
+    issuedAt: START,
+    expiresAt: START + 1_000_000,
+    nonce: 'c4'.repeat(32)
+  }, table, catalogue, { now: START })
+  t.is(config.relayIds.length, 3, 'the bound preserves a three-relay roster with multiple standbys')
+  const overflowRelay = keyPair(140)
+  t.exception(() => createSignedRelayCatalogue({
+    catalogueSeq: 1,
+    relays: fields.concat({
+      relayId: keyHex(overflowRelay),
+      operatorId: 'bound-operator-overflow',
+      failureDomainId: 'bound-domain-overflow',
+      rotationPriority: 0
+    }),
+    issuedAt: START,
+    expiresAt: START + 1_000_000,
+    nonce: 'c5'.repeat(32)
+  }, table, { now: START }), /maximum count/, 'catalogue cap plus one fails closed')
+
+  t.ok(assertRelayAbsenceArtifactBounds('x'.repeat(RELAY_ABSENCE_MAX_ARTIFACT_BYTES - 2)), 'exact artifact byte cap is accepted')
+  t.exception(
+    () => assertRelayAbsenceArtifactBounds('x'.repeat(RELAY_ABSENCE_MAX_ARTIFACT_BYTES - 1)),
+    /maximum bytes/,
+    'one byte beyond the artifact cap is rejected'
+  )
+  let atDepth = 'leaf'
+  for (let i = 1; i < RELAY_ABSENCE_MAX_ARTIFACT_DEPTH; i++) atDepth = [atDepth]
+  t.ok(assertRelayAbsenceArtifactBounds(atDepth), 'exact artifact depth cap is accepted')
+  t.exception(() => assertRelayAbsenceArtifactBounds([atDepth]), /maximum depth/, 'one level beyond the artifact depth cap is rejected')
+  t.is(RELAY_ABSENCE_MAX_RETAINED, 8, 'per-table retained maps have a small explicit entry cap')
+  const retainedArtifactBudget = RELAY_ABSENCE_MAX_RETAINED * RELAY_ABSENCE_MAX_ARTIFACT_BYTES * 6
+  // Four maps retain one bounded artifact per entry. A transition lock retains
+  // both a request and an approval (which embeds its normalized request), so
+  // count two artifact-sized payloads for that fifth map.
+  t.ok(
+    retainedArtifactBudget < RELAY_ABSENCE_MAX_TABLE_STATE_BYTES,
+    'all retained-artifact maps, including transition-lock duplication, fit under the per-table byte cap'
+  )
+  const max = Number.MAX_SAFE_INTEGER
+  const maxSession = 'ff'.repeat(32)
+  const maxLease = createLivenessLease({
+    tableKey: keyHex(table),
+    handId: max,
+    membershipEpoch: max,
+    sessionId: maxSession,
+    leaseSeq: max,
+    relayRosterSeq: max,
+    activeRelayRosterHash: maxSession,
+    relayEpoch: max,
+    relayId: keyHex(relays[0]),
+    relayBootEpoch: max,
+    graceMs: max,
+    issuedAt: max,
+    expiresAt: max,
+    nonce: maxSession
+  }, relays[1], { now: max })
+  const maxStreamKey = [maxLease.tableKey, maxLease.membershipEpoch, maxLease.playerId, maxLease.sessionId].join(':')
+  const maxStreamBytes = b4a.byteLength(JSON.stringify([maxStreamKey, maxLease])) +
+    b4a.byteLength(JSON.stringify([maxStreamKey, maxLease.leaseSeq])) + 2
+  t.ok(b4a.byteLength(JSON.stringify(maxLease)) <= 1024, 'a max-shaped fixed-schema lease remains below one KiB')
+  t.ok(
+    retainedArtifactBudget + (RELAY_ABSENCE_MAX_LEASE_STREAMS * maxStreamBytes) < RELAY_ABSENCE_MAX_TABLE_STATE_BYTES,
+    'the complete configured lease/high-water capacity fits alongside worst-case retained artifacts'
+  )
+  t.ok(RELAY_ABSENCE_MAX_TABLE_STATE_BYTES <= 2 * 1024 * 1024, 'per-table serialized state is capped at two MiB')
+
+  const f = await fixture({ authorityCount: 1 })
+  await f.authorities[0].stop()
+  const base = f.persistences[0].snapshot()
+  const exact = clone(base)
+  exact.tables[0].leaseHighWater = Array.from({ length: RELAY_ABSENCE_MAX_LEASE_STREAMS }, (_, index) => [`bounded-stream:${index}`, index])
+  resignState(exact, f.relays[0])
+  const exactAuthority = new RelayAbsenceAuthority({
+    keyPair: f.relays[0],
+    persistence: createMemoryRelayAbsencePersistence(exact),
+    now: () => f.clock.now
+  })
+  await exactAuthority.start()
+  t.is(exactAuthority.tables.get(f.config.tableKey).leaseHighWater.size, RELAY_ABSENCE_MAX_LEASE_STREAMS, 'exact persisted stream cap hydrates')
+  await exactAuthority.stop()
+
+  const overflow = clone(base)
+  overflow.tables[0].leaseHighWater = Array.from({ length: RELAY_ABSENCE_MAX_LEASE_STREAMS + 1 }, (_, index) => [`overflow-stream:${index}`, index])
+  resignState(overflow, f.relays[0])
+  const overflowAuthority = new RelayAbsenceAuthority({
+    keyPair: f.relays[0],
+    persistence: createMemoryRelayAbsencePersistence(overflow),
+    now: () => f.clock.now
+  })
+  await t.exception(overflowAuthority.start(), /leaseHighWater exceeds configured limit/, 'persisted stream cap plus one fails before Map allocation')
+
+  const oversized = clone(base)
+  oversized.tables[0].leaseHighWater = [['x'.repeat(RELAY_ABSENCE_MAX_TABLE_STATE_BYTES), 0]]
+  resignState(oversized, f.relays[0])
+  const oversizedAuthority = new RelayAbsenceAuthority({
+    keyPair: f.relays[0],
+    persistence: createMemoryRelayAbsencePersistence(oversized),
+    now: () => f.clock.now
+  })
+  await t.exception(oversizedAuthority.start(), /table exceeds maximum bytes/, 'oversized per-table state fails closed before hydration')
+})
+
+test('relay absence resource-bound documentation stays in code parity', t => {
+  const contract = readFileSync(new URL('../../docs/P2POKER-RELAY-ABSENCE-V1.md', import.meta.url), 'utf8')
+  const expected = [
+    ['catalogue relays', RELAY_ABSENCE_MAX_CATALOGUE_RELAYS],
+    ['artifact bytes', RELAY_ABSENCE_MAX_ARTIFACT_BYTES],
+    ['artifact depth', RELAY_ABSENCE_MAX_ARTIFACT_DEPTH],
+    ['retained entries per artifact map', RELAY_ABSENCE_MAX_RETAINED],
+    ['lease streams per table', RELAY_ABSENCE_MAX_LEASE_STREAMS],
+    ['persisted bytes per table', RELAY_ABSENCE_MAX_TABLE_STATE_BYTES],
+    ['persisted bytes per relay', RELAY_ABSENCE_MAX_STATE_BYTES]
+  ]
+  for (const [label, value] of expected) {
+    t.ok(contract.includes(`| ${label} | \`${value}\` |`), `${label} documentation matches the exported bound`)
+  }
 })
 
 test('relay health equivocation is durable and only a strictly newer statement clears it', async t => {
@@ -1006,10 +1368,7 @@ test('fixed-clock health creation is monotonic, durable, and retains the relay o
     healthProbe: healthyProbe,
     tableMember: tableMemberFor(f)
   })
-  await upgraded.start()
-  f.authorities[0] = upgraded
-  const afterLegacyUpgrade = await upgraded.createHealth({ tableKey: f.config.tableKey })
-  t.is(afterLegacyUpgrade.health.issuedAt, f.clock.now + 4, 'legacy state derives ordering from signed own health')
+  await t.exception(upgraded.start(), /unknown or missing field/, 'state v2 rejects a partial high-water snapshot instead of guessing')
   await stopAll(f)
 })
 
@@ -1569,6 +1928,18 @@ function keyHex (keyPair) {
 
 function clone (value) {
   return JSON.parse(JSON.stringify(value))
+}
+
+function resignState (snapshot, relayKeyPair) {
+  delete snapshot.signature
+  const signature = b4a.alloc(sodium.crypto_sign_BYTES)
+  sodium.crypto_sign_detached(
+    signature,
+    b4a.from(hashRelayAbsenceValue(snapshot), 'hex'),
+    relayKeyPair.secretKey
+  )
+  snapshot.signature = b4a.toString(signature, 'hex')
+  return snapshot
 }
 
 function healthyProbe () {

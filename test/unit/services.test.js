@@ -257,6 +257,7 @@ test('ServiceRegistry - startAll and stopAll', async (t) => {
 
 test('ServiceRegistry - startAll fail-closed unregisters failed service', async (t) => {
   const registry = new ServiceRegistry()
+  let failedStops = 0
 
   class GoodService extends ServiceProvider {
     manifest () { return { name: 'good', version: '1.0.0', capabilities: [] } }
@@ -266,6 +267,7 @@ test('ServiceRegistry - startAll fail-closed unregisters failed service', async 
   class BadService extends ServiceProvider {
     manifest () { return { name: 'bad', version: '1.0.0', capabilities: [] } }
     async start () { throw new Error('boom') }
+    async stop () { failedStops++ }
   }
 
   registry.register(new GoodService())
@@ -276,6 +278,7 @@ test('ServiceRegistry - startAll fail-closed unregisters failed service', async 
   t.is(result.failed[0].name, 'bad', 'failed service recorded')
   t.is(registry.services.has('good'), true, 'healthy service stays registered')
   t.is(registry.services.has('bad'), false, 'failed service removed')
+  t.is(failedStops, 1, 'partially started provider is stopped before removal')
 })
 
 test('ServiceRegistry - runtime failed service fails closed and can restart', async (t) => {

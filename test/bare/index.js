@@ -85,6 +85,21 @@ test('bare: relay absence health probe requires running, live, flushed server di
   t.absent((await relay.getRelayAbsenceHealth()).healthy, 'stopping is negative')
 })
 
+test('bare: connection path gives ServiceProtocol only the normalized remote hex identity', async (t) => {
+  const { BareRelay } = await import('p2p-hiverelay/core/relay-node/bare-relay.js')
+  const relay = new BareRelay({ storage: '/tmp/bare-remote-id-' + Date.now() })
+  const remote = bareKeyPair(79).publicKey
+  const info = { publicKey: remote, client: true }
+  const calls = {}
+  const conn = { on () {} }
+  relay.store = { replicate () {} }
+  relay._seedProtocol = { attach: (_conn, value) => { calls.seed = value } }
+  relay._serviceProtocol = { attach: (_conn, value) => { calls.service = value } }
+  relay._onConnection(conn, info)
+  t.is(calls.service, b4a.toString(remote, 'hex'), 'service channel key is stable lowercase hex')
+  t.is(calls.seed, info, 'protocols whose API expects Hyperswarm metadata keep the info object')
+})
+
 test('bare: relay absence client verifier and restart-safe authority share the Node wire schema', async (t) => {
   const {
     RELAY_ABSENCE_VERSION_MANIFEST,
@@ -93,7 +108,7 @@ test('bare: relay absence client verifier and restart-safe authority share the N
     createSignedRelayCatalogue,
     verifyLivenessLease
   } = await import('p2p-hiverelay-client/relay-absence.js')
-  t.is(RELAY_ABSENCE_VERSION_MANIFEST.artifactVersion, '1.2.0', 'Bare public client sees the removal-evidence manifest')
+  t.is(RELAY_ABSENCE_VERSION_MANIFEST.artifactVersion, '1.2.1', 'Bare public client sees the hardened persistence manifest')
   const {
     RelayAbsenceAuthority,
     createMemoryRelayAbsencePersistence
@@ -209,6 +224,314 @@ test('bare: relay absence filesystem persistence syncs generations and invalidat
     await fs.rm(root, { recursive: true, force: true })
   }
 })
+
+test('bare: selected-service startup errors fail closed and clean partial lifecycle state', async (t) => {
+  const fs = await import('bare-fs/promises')
+  const os = await import('bare-os')
+  const path = await import('bare-path')
+  const { BareRelay } = await import('p2p-hiverelay/core/relay-node/bare-relay.js')
+  const { ServiceRegistry } = await import('p2p-hiverelay/core/services/registry.js')
+  const root = path.join(os.cwd(), `.relay-absence-bare-start-failure-${Date.now()}-${Math.floor(Math.random() * 1e9)}`)
+  const originalStartAll = ServiceRegistry.prototype.startAll
+  let relay = null
+  try {
+    ServiceRegistry.prototype.startAll = async function (context) {
+      const result = await originalStartAll.call(this, context)
+      return { ...result, failed: result.failed.concat({ name: 'injected-selected-service', error: 'injected failure' }) }
+    }
+    relay = new BareRelay({
+      storage: path.join(root, 'relay'),
+      services: ['poker'],
+      enableHttp: false,
+      enableRelay: false,
+      enableSeeding: false,
+      catalogSync: false,
+      federation: { enabled: false }
+    })
+    await t.exception(relay.start(), /SERVICE_START_FAILED: injected-selected-service/, 'selected-service failure aborts Bare relay startup')
+    t.is(relay.running, false, 'failed startup never advertises a running relay')
+    t.is(relay.serviceRegistry, null, 'registry-owned providers are stopped and cleared')
+    t.is(relay._serviceProtocol, null, 'dispatch protocol is never left reachable')
+    t.is(relay.swarm, null, 'partially started swarm is destroyed')
+    t.is(relay.store, null, 'partially started store is closed')
+  } finally {
+    ServiceRegistry.prototype.startAll = originalStartAll
+    if (relay) await relay.stop()
+    t.ok(
+      await removeBareTestRoot(fs, path, root, '.relay-absence-bare-start-failure-'),
+      'verified startup-failure store is removed without residue'
+    )
+  }
+})
+
+test('bare: selected Poker runs through production registry/RPC and default persistence across restart', async (t) => {
+  const fs = await import('bare-fs/promises')
+  const os = await import('bare-os')
+  const path = await import('bare-path')
+  const { BareRelay } = await import('p2p-hiverelay/core/relay-node/bare-relay.js')
+  const {
+    artifactFingerprint,
+    createAbsenceAttestation,
+    createAbsenceCertificate,
+    createAbsenceRequest,
+    createLivenessLease,
+    createRelayHealth,
+    createSignedAbsenceConfig,
+    createSignedRelayCatalogue,
+    relayRosterTuple
+  } = await import('p2p-hiverelay-client/relay-absence.js')
+  const { RELAY_ABSENCE_STATE_FILE } = await import('p2p-hiverelay/core/relay-absence-authority.js')
+  const root = path.join(os.cwd(), `.relay-absence-bare-production-${Date.now()}-${Math.floor(Math.random() * 1e9)}`)
+  const storage = path.join(root, 'relay')
+  const relayOpts = {
+    storage,
+    services: ['poker'],
+    enableHttp: false,
+    enableRelay: false,
+    enableSeeding: false,
+    catalogSync: false,
+    federation: { enabled: false }
+  }
+  const table = bareKeyPair(150)
+  const player = bareKeyPair(151)
+  const peerA = bareKeyPair(152)
+  const peerB = bareKeyPair(153)
+  const standby = bareKeyPair(154)
+  const playerId = bareKeyHex(player)
+  const sessionId = 'a5'.repeat(32)
+  let relay = null
+  try {
+    relay = new BareRelay(relayOpts)
+    await relay.start()
+    let poker = relay.serviceRegistry.services.get('poker')
+    t.ok(poker, 'operator-selected Poker is registered on the production Bare path')
+    t.is(poker.status, 'running', 'registry marks Poker running before dispatch')
+    t.is(poker.context.node, relay, 'registry context contains the Bare node')
+    t.is(poker.context.store, relay.store, 'registry context contains the production Corestore')
+    t.is(poker.context.config, relay.config, 'registry context contains configured storage and policy')
+
+    let rpcId = 1
+    const rpc = (method, params, remote = playerId) => barePokerRpc(relay, remote, rpcId++, method, params)
+    const created = await rpc('createTable', {
+      tableKey: bareKeyHex(table),
+      writers: [playerId],
+      options: { mode: 'practice' }
+    })
+    t.is(created.tableKey, bareKeyHex(table), 'Poker createTable dispatches over ServiceProtocol')
+
+    const now = Date.now()
+    const relayKeyPair = relay.keyPair
+    const rosterKeys = [relayKeyPair, peerA, peerB]
+    const catalogue = createSignedRelayCatalogue({
+      catalogueSeq: 0,
+      relays: [...rosterKeys, standby].map((keyPair, index) => ({
+        relayId: bareKeyHex(keyPair),
+        operatorId: `bare-production-operator-${index}`,
+        failureDomainId: `bare-production-domain-${index}`,
+        rotationPriority: 100 - index
+      })),
+      issuedAt: now,
+      expiresAt: now + 5 * 60_000,
+      nonce: 'a6'.repeat(32)
+    }, table, { now })
+    const config = createSignedAbsenceConfig({
+      relayIds: rosterKeys.map(bareKeyHex),
+      issuedAt: now,
+      expiresAt: now + 5 * 60_000,
+      nonce: 'a7'.repeat(32)
+    }, table, catalogue, { now })
+    const roster = relayRosterTuple(config)
+    t.ok((await rpc('configureRelayAbsence', { config, catalogue })).ok, 'configuration dispatch persists through the selected service')
+    const statePath = path.join(storage, RELAY_ABSENCE_STATE_FILE)
+    const firstState = JSON.parse(await fs.readFile(statePath, 'utf8'))
+    t.is(firstState.relayId, bareKeyHex(relayKeyPair), 'default persistence lives under configured Bare storage')
+    const firstBoot = poker.provider.absenceAuthority.bootEpoch
+
+    const lease0 = createLivenessLease({
+      ...roster,
+      handId: 1,
+      membershipEpoch: 1,
+      sessionId,
+      leaseSeq: 0,
+      relayId: bareKeyHex(relayKeyPair),
+      relayBootEpoch: firstBoot,
+      graceMs: config.graceMs,
+      issuedAt: now,
+      expiresAt: now + 10_000,
+      nonce: 'a8'.repeat(32)
+    }, player, { now })
+    t.is(
+      (await rpc('announceLivenessLease', { lease: lease0 }, bareKeyHex(standby))).reason,
+      'lease-caller-mismatch',
+      'RPC transport identity, not caller params, authenticates the lease'
+    )
+    t.ok((await rpc('announceLivenessLease', { lease: lease0 })).ok, 'matching authenticated peer commits the lease high-water')
+
+    const healthA = createRelayHealth({
+      ...roster,
+      relayBootEpoch: 1,
+      issuedAt: now,
+      expiresAt: now + 30_000,
+      nonce: 'a9'.repeat(32)
+    }, peerA, { now })
+    const healthB = createRelayHealth({
+      ...roster,
+      relayBootEpoch: 1,
+      issuedAt: now,
+      expiresAt: now + 30_000,
+      nonce: 'aa'.repeat(32)
+    }, peerB, { now })
+    t.ok((await rpc('observeRelayHealth', { health: healthA })).ok)
+    t.ok((await rpc('observeRelayHealth', { health: healthB })).ok)
+
+    const historicalIssuedAt = now - 70_000
+    const historicalExpiresAt = now - 61_000
+    const historicalLease = (relayKeyPair, nonce) => createLivenessLease({
+      ...roster,
+      handId: 2,
+      membershipEpoch: 1,
+      sessionId: 'ab'.repeat(32),
+      leaseSeq: 0,
+      relayId: bareKeyHex(relayKeyPair),
+      relayBootEpoch: 1,
+      graceMs: config.graceMs,
+      issuedAt: historicalIssuedAt,
+      expiresAt: historicalExpiresAt,
+      nonce
+    }, player, { now: historicalIssuedAt })
+    const leaseA = historicalLease(peerA, 'ac'.repeat(32))
+    const leaseB = historicalLease(peerB, 'ad'.repeat(32))
+    const boundary = historicalExpiresAt + config.graceMs
+    const request = createAbsenceRequest(leaseA, {
+      now,
+      issuedAt: boundary,
+      expiresAt: boundary + config.certificateTtlMs,
+      roster,
+      certificateTtlMs: config.certificateTtlMs,
+      nonce: 'ae'.repeat(32)
+    })
+    const attest = (lease, keyPair) => createAbsenceAttestation(request, lease, keyPair, {
+      relayBootEpoch: 1,
+      issuedAt: now,
+      expiresAt: request.expiresAt
+    }, {
+      now,
+      roster,
+      certificateTtlMs: config.certificateTtlMs,
+      allowExpired: true
+    })
+    const certificate = createAbsenceCertificate(request, [attest(leaseA, peerA), attest(leaseB, peerB)], {
+      now,
+      roster,
+      catalogue,
+      relayHealth: [healthA, healthB],
+      certificateTtlMs: config.certificateTtlMs
+    })
+    t.ok((await rpc('retainAbsenceCertificate', { certificate })).ok, 'terminal replay guard commits through RPC')
+    const certificateFingerprint = artifactFingerprint(certificate)
+
+    await relay.stop()
+    relay = new BareRelay(relayOpts)
+    await relay.start()
+    poker = relay.serviceRegistry.services.get('poker')
+    t.is(poker.status, 'running', 'Poker is running after a real Bare stop/restart')
+    t.is(poker.provider.absenceAuthority.bootEpoch, firstBoot + 1, 'default filesystem state advances the boot epoch')
+    rpcId = 100
+    await barePokerRpc(relay, playerId, rpcId++, 'createTable', {
+      tableKey: bareKeyHex(table),
+      writers: [playerId],
+      options: { mode: 'practice' }
+    })
+    t.ok((await barePokerRpc(relay, playerId, rpcId++, 'configureRelayAbsence', { config, catalogue })).ok)
+    t.is(
+      (await barePokerRpc(relay, playerId, rpcId++, 'retainAbsenceCertificate', { certificate })).reason,
+      'replay',
+      'terminal replay consumption survives production restart'
+    )
+    const secondBoot = poker.provider.absenceAuthority.bootEpoch
+    const now2 = Date.now()
+    const sameSequence = createLivenessLease({
+      ...roster,
+      handId: 1,
+      membershipEpoch: 1,
+      sessionId,
+      leaseSeq: 0,
+      relayId: bareKeyHex(relay.keyPair),
+      relayBootEpoch: secondBoot,
+      graceMs: config.graceMs,
+      issuedAt: now2,
+      expiresAt: now2 + 10_000,
+      nonce: 'af'.repeat(32)
+    }, player, { now: now2 })
+    t.is(
+      (await barePokerRpc(relay, playerId, rpcId++, 'announceLivenessLease', { lease: sameSequence })).reason,
+      'stale-lease-sequence',
+      'lease high-water survives production restart'
+    )
+    const nextSequence = createLivenessLease({ ...sameSequence, leaseSeq: 1, nonce: 'b0'.repeat(32), signature: undefined }, player, { now: now2 })
+    t.ok((await barePokerRpc(relay, playerId, rpcId++, 'announceLivenessLease', { lease: nextSequence })).ok, 'higher sequence resumes on the new boot')
+    t.is(artifactFingerprint(certificate), certificateFingerprint, 'wire artifact remains stable across the lifecycle')
+  } finally {
+    if (relay) await relay.stop().catch(() => {})
+    t.ok(
+      await removeBareTestRoot(fs, path, root, '.relay-absence-bare-production-'),
+      'verified production lifecycle store is removed without residue'
+    )
+  }
+})
+
+async function removeBareTestRoot (fs, path, root, expectedPrefix) {
+  const resolved = path.resolve(root)
+  const cwd = path.resolve('.')
+  if (path.dirname(resolved) !== cwd || !path.basename(resolved).startsWith(expectedPrefix)) {
+    throw new Error('refusing unsafe Bare test cleanup path: ' + resolved)
+  }
+  const rootInfo = await fs.lstat(resolved)
+  if (!rootInfo.isDirectory() || isLink(rootInfo)) {
+    throw new Error('refusing linked or non-directory Bare test root: ' + resolved)
+  }
+  await assertBareTreeHasNoLinks(fs, path, resolved)
+  await fs.rm(resolved, { recursive: true, force: false })
+  try {
+    await fs.lstat(resolved)
+  } catch (err) {
+    if (err?.code === 'ENOENT') return true
+    throw err
+  }
+  throw new Error('Bare test root remains after cleanup: ' + resolved)
+}
+
+async function assertBareTreeHasNoLinks (fs, path, directory) {
+  for (const name of await fs.readdir(directory)) {
+    const child = path.join(directory, name)
+    const info = await fs.lstat(child)
+    if (isLink(info)) throw new Error('refusing linked Bare test entry: ' + child)
+    if (info.isDirectory()) await assertBareTreeHasNoLinks(fs, path, child)
+  }
+}
+
+function isLink (info) {
+  return typeof info.isSymbolicLink === 'function' && info.isSymbolicLink()
+}
+
+async function barePokerRpc (relay, remotePubkey, id, method, params) {
+  const sent = []
+  const protocol = relay._serviceProtocol
+  protocol.channels.set(remotePubkey, {
+    channel: { opened: true, close () {} },
+    msgHandler: { send: message => sent.push(message) }
+  })
+  protocol.setPeerRole(remotePubkey, 'authenticated-user')
+  try {
+    await protocol._handleRequest(remotePubkey, { id, service: 'poker', method, params })
+  } finally {
+    protocol.channels.delete(remotePubkey)
+  }
+  const response = sent.find(message => message.id === id)
+  if (!response) throw new Error('missing Poker RPC response')
+  if (response.error) throw new Error(response.error)
+  return response.result
+}
 
 function bareKeyPair (byte) {
   const publicKey = b4a.alloc(sodium.crypto_sign_PUBLICKEYBYTES)

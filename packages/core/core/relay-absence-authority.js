@@ -8,13 +8,14 @@
  * weaken monotonic checks.
  */
 
-import { chmod, open, readFile, rename, mkdir, unlink, writeFile } from 'fs/promises'
+import { chmod, open, readFile, rename, mkdir, stat, unlink, writeFile } from 'fs/promises'
 import { basename, dirname, join } from 'path'
 import b4a from 'b4a'
 import sodium from 'sodium-universal'
 import {
   RELAY_ABSENCE_DEFAULT_HEALTH_TTL_MS,
   RELAY_ABSENCE_CLOCK_SKEW_MS,
+  RELAY_ABSENCE_MAX_CATALOGUE_RELAYS,
   RELAY_ABSENCE_PROTOCOL_VERSION,
   RelayAbsenceReplayGuard,
   absenceContextFingerprint,
@@ -42,10 +43,34 @@ import {
   verifyRotationRequest
 } from './relay-absence.js'
 
-export const RELAY_ABSENCE_STATE_VERSION = 1
+export const RELAY_ABSENCE_STATE_VERSION = 2
 export const RELAY_ABSENCE_STATE_FILE = 'poker-relay-absence-state.json'
-export const RELAY_ABSENCE_MAX_RETAINED = 256
-export const RELAY_ABSENCE_MAX_LEASE_STREAMS = 4096
+export const RELAY_ABSENCE_MAX_RETAINED = 8
+export const RELAY_ABSENCE_MAX_LEASE_STREAMS = 128
+export const RELAY_ABSENCE_MAX_TABLES = 1024
+export const RELAY_ABSENCE_MAX_TABLE_STATE_BYTES = 2 * 1024 * 1024
+export const RELAY_ABSENCE_MAX_STATE_BYTES = 16 * 1024 * 1024
+
+const STATE_DATA_KEYS = ['stateVersion', 'protocolVersion', 'relayId', 'bootEpoch', 'generation', 'tables']
+const STATE_SNAPSHOT_KEYS = [...STATE_DATA_KEYS, 'signature']
+const TABLE_STATE_KEYS = [
+  'tableKey',
+  'config',
+  'catalogue',
+  'roster',
+  'leaseHighWater',
+  'leases',
+  'relayHealth',
+  'relayHealthEquivocations',
+  'removalEvidence',
+  'healthIssuedAtHighWater',
+  'issuedAbsence',
+  'issuedRotation',
+  'certificates',
+  'rotations',
+  'transitionLocks',
+  'replayGuard'
+]
 
 const SERIALIZED = Symbol('relay-absence-serialized-operation')
 
@@ -55,11 +80,13 @@ export class RelayAbsenceAuthority {
     this.persistence = opts.persistence || null
     this.persistencePath = typeof opts.persistencePath === 'string' ? opts.persistencePath : null
     this.maxRetained = Number.isSafeInteger(opts.maxRetained) && opts.maxRetained > 0
-      ? opts.maxRetained
+      ? Math.min(opts.maxRetained, RELAY_ABSENCE_MAX_RETAINED)
       : RELAY_ABSENCE_MAX_RETAINED
-    this.maxTables = Number.isSafeInteger(opts.maxTables) && opts.maxTables > 0 ? opts.maxTables : 1024
+    this.maxTables = Number.isSafeInteger(opts.maxTables) && opts.maxTables > 0
+      ? Math.min(opts.maxTables, RELAY_ABSENCE_MAX_TABLES)
+      : RELAY_ABSENCE_MAX_TABLES
     this.maxLeaseStreams = Number.isSafeInteger(opts.maxLeaseStreams) && opts.maxLeaseStreams > 0
-      ? opts.maxLeaseStreams
+      ? Math.min(opts.maxLeaseStreams, RELAY_ABSENCE_MAX_LEASE_STREAMS)
       : RELAY_ABSENCE_MAX_LEASE_STREAMS
     this.healthProbe = typeof opts.healthProbe === 'function' ? opts.healthProbe : null
     this.tableActive = typeof opts.tableActive === 'function' ? opts.tableActive : null
@@ -99,9 +126,11 @@ export class RelayAbsenceAuthority {
     const snapshot = await this.persistence.load()
     if (snapshot) this._hydrate(snapshot)
     this.bootEpoch++
+    const now = this._time()
     for (const record of this.tables.values()) {
       record.relayHealth.delete(this.relayId)
       record.relayHealthEquivocations.delete(this.relayId)
+      pruneExpiredTransitionRequests(record, now)
     }
     this.started = true
     try {
@@ -159,7 +188,7 @@ export class RelayAbsenceAuthority {
       if (!sameRoster(existing.roster, checked.roster)) return diagnostic('configure', 'roster', 'rotation-certificate-required', { paused: true })
     }
     const before = this._stateData()
-    const record = existing || newTableRecord(next.tableKey)
+    const record = existing || newTableRecord(next.tableKey, this.maxRetained)
     record.config = next
     record.catalogue = checked.catalogue
     record.roster = existing ? existing.roster : checked.roster
@@ -460,9 +489,11 @@ export class RelayAbsenceAuthority {
     const record = recordResult.record
     let tupleKey
     let successorFingerprint
+    let suppliedRequestFingerprint
     try {
       tupleKey = relayRotationTupleKey(args.request)
       successorFingerprint = relayRotationSuccessorFingerprint(args.request)
+      suppliedRequestFingerprint = artifactFingerprint(args.request)
     } catch (err) {
       return diagnostic('relay-roster', 'rotation-request', reason(err), { paused: true })
     }
@@ -470,7 +501,8 @@ export class RelayAbsenceAuthority {
     if (existingLock && existingLock.successorFingerprint !== successorFingerprint) {
       return diagnostic('relay-roster', 'transition-lock', 'conflicting-successor', { paused: true })
     }
-    if (existingLock?.approval?.relayBootEpoch === this.bootEpoch) {
+    if (existingLock?.approval?.relayBootEpoch === this.bootEpoch &&
+        existingLock.requestFingerprint === suppliedRequestFingerprint) {
       return {
         ok: true,
         approval: existingLock.approval,
@@ -479,8 +511,16 @@ export class RelayAbsenceAuthority {
         idempotent: true
       }
     }
+    // The durable lock chooses a successor for the current tuple; the signed
+    // request and approval are short-lived material carried by that lock. Do
+    // not sign a second live request, but after expiry (including across a
+    // restart) permit a fresh request for the exact locked successor.
+    if (existingLock?.request && existingLock.request.expiresAt >= now &&
+        existingLock.requestFingerprint !== suppliedRequestFingerprint) {
+      return diagnostic('relay-roster', 'transition-lock', 'active-request-conflict', { paused: true })
+    }
     const relayHealth = [...record.relayHealth.values()]
-    const requestCheck = verifyRotationRequest(existingLock?.request || args.request, {
+    const requestCheck = verifyRotationRequest(args.request, {
       now,
       roster: record.roster,
       catalogue: record.catalogue,
@@ -514,14 +554,15 @@ export class RelayAbsenceAuthority {
       return diagnostic('relay-roster', 'replacement-health', 'replacement-unhealthy', { paused: true })
     }
     const requestFingerprint = artifactFingerprint(request)
-    if (record.issuedRotation.has(requestFingerprint) && !existingLock) {
+    if (record.issuedRotation.has(requestFingerprint) &&
+        existingLock?.requestFingerprint !== requestFingerprint) {
       return diagnostic('relay-roster', 'rotation-approval', 'request-replay', {
         certificateFingerprint: requestFingerprint,
         paused: true
       })
     }
     for (const item of record.issuedRotation.values()) {
-      if (existingLock && item.approval.requestFingerprint === existingLock.requestFingerprint) continue
+      if (existingLock && lockedSuccessorMatches(item.approval.request, existingLock)) continue
       if (sameRotationContext(item.approval.request, request)) {
         return diagnostic('relay-roster', 'rotation-approval', 'rotation-context-replay', {
           certificateFingerprint: item.approval.requestFingerprint,
@@ -755,30 +796,36 @@ export class RelayAbsenceAuthority {
       for (const [key, item] of record.issuedRotation) if (item.expiresAt < now) record.issuedRotation.delete(key)
       for (const [key, certificate] of record.certificates) if (certificate.request.expiresAt < now) record.certificates.delete(key)
       record.replayGuard.prune(now)
+      pruneExpiredTransitionRequests(record, now)
       trimMap(record.transitionLocks, this.maxRetained)
     }
   }
 
   _stateData (opts = {}) {
-    const tables = [...this.tables.values()].sort((a, b) => a.tableKey.localeCompare(b.tableKey)).map(record => ({
-      tableKey: record.tableKey,
-      config: record.config,
-      catalogue: record.catalogue,
-      roster: record.roster,
-      leaseHighWater: sortedEntries(record.leaseHighWater),
-      leases: sortedEntries(record.leases),
-      relayHealth: sortedEntries(record.relayHealth),
-      relayHealthEquivocations: sortedEntries(record.relayHealthEquivocations),
-      removalEvidence: sortedEntries(record.removalEvidence),
-      healthIssuedAtHighWater: record.healthIssuedAtHighWater,
-      issuedAbsence: sortedEntries(record.issuedAbsence),
-      issuedRotation: sortedEntries(record.issuedRotation),
-      certificates: sortedEntries(record.certificates),
-      rotations: sortedEntries(record.rotations),
-      transitionLocks: sortedEntries(record.transitionLocks),
-      replayGuard: opts.replayOverride?.get(record.tableKey) || record.replayGuard.snapshot()
-    }))
-    return {
+    if (this.tables.size > this.maxTables) throw new Error('persisted tables exceed configured limit')
+    const tables = [...this.tables.values()].sort((a, b) => a.tableKey.localeCompare(b.tableKey)).map(record => {
+      const item = {
+        tableKey: record.tableKey,
+        config: record.config,
+        catalogue: record.catalogue,
+        roster: record.roster,
+        leaseHighWater: sortedEntries(record.leaseHighWater),
+        leases: sortedEntries(record.leases),
+        relayHealth: sortedEntries(record.relayHealth),
+        relayHealthEquivocations: sortedEntries(record.relayHealthEquivocations),
+        removalEvidence: sortedEntries(record.removalEvidence),
+        healthIssuedAtHighWater: record.healthIssuedAtHighWater,
+        issuedAbsence: sortedEntries(record.issuedAbsence),
+        issuedRotation: sortedEntries(record.issuedRotation),
+        certificates: sortedEntries(record.certificates),
+        rotations: sortedEntries(record.rotations),
+        transitionLocks: sortedEntries(record.transitionLocks),
+        replayGuard: opts.replayOverride?.get(record.tableKey) || record.replayGuard.snapshot()
+      }
+      assertPersistedTableBounds(item, this)
+      return item
+    })
+    const data = {
       stateVersion: RELAY_ABSENCE_STATE_VERSION,
       protocolVersion: RELAY_ABSENCE_PROTOCOL_VERSION,
       relayId: this.relayId,
@@ -786,6 +833,8 @@ export class RelayAbsenceAuthority {
       generation: opts.generation ?? this.generation,
       tables
     }
+    if (jsonBytes(data) > RELAY_ABSENCE_MAX_STATE_BYTES) throw new Error('relay absence state exceeds maximum bytes')
+    return data
   }
 
   _snapshot (generation) {
@@ -793,11 +842,15 @@ export class RelayAbsenceAuthority {
     const digest = b4a.from(hashRelayAbsenceValue(data), 'hex')
     const signature = b4a.alloc(sodium.crypto_sign_BYTES)
     sodium.crypto_sign_detached(signature, digest, this.keyPair.secretKey)
-    return { ...data, signature: b4a.toString(signature, 'hex') }
+    const snapshot = { ...data, signature: b4a.toString(signature, 'hex') }
+    if (jsonBytes(snapshot) > RELAY_ABSENCE_MAX_STATE_BYTES) throw new Error('relay absence state exceeds maximum bytes')
+    return snapshot
   }
 
   _hydrate (snapshot) {
     if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) throw new Error('relay absence state must be an object')
+    assertExactFields(snapshot, STATE_SNAPSHOT_KEYS, 'relay absence state')
+    if (jsonBytes(snapshot) > RELAY_ABSENCE_MAX_STATE_BYTES) throw new Error('relay absence state exceeds maximum bytes')
     const { signature, ...data } = snapshot
     if (data.stateVersion !== RELAY_ABSENCE_STATE_VERSION || data.protocolVersion !== RELAY_ABSENCE_PROTOCOL_VERSION) throw new Error('unsupported relay absence state version')
     if (data.relayId !== this.relayId) throw new Error('relay absence state identity mismatch')
@@ -812,10 +865,13 @@ export class RelayAbsenceAuthority {
   }
 
   _hydrateData (data) {
+    assertExactFields(data, STATE_DATA_KEYS, 'relay absence state data')
     if (!Number.isSafeInteger(data.bootEpoch) || data.bootEpoch < 0) throw new Error('bad persisted boot epoch')
     if (!Array.isArray(data.tables)) throw new Error('bad persisted tables')
+    if (data.tables.length > this.maxTables) throw new Error('persisted tables exceed configured limit')
     const tables = new Map()
     for (const item of data.tables) {
+      assertPersistedTableBounds(item, this)
       const checked = verifyAbsenceConfig(item.config, {
         catalogue: item.catalogue,
         now: Math.min(item.config?.expiresAt || 0, item.catalogue?.expiresAt || 0),
@@ -824,7 +880,7 @@ export class RelayAbsenceAuthority {
       if (!checked.ok) throw new Error('bad persisted absence config: ' + checked.reason)
       const roster = relayRosterTuple(item.roster)
       if (roster.tableKey !== checked.config.tableKey) throw new Error('bad persisted roster table')
-      const record = newTableRecord(checked.config.tableKey)
+      const record = newTableRecord(checked.config.tableKey, this.maxRetained)
       record.config = checked.config
       record.catalogue = checked.catalogue
       record.roster = roster
@@ -834,7 +890,7 @@ export class RelayAbsenceAuthority {
         throw new Error('persisted lease streams exceed configured limit')
       }
       record.relayHealth = mapFromEntries(item.relayHealth, 'relayHealth')
-      record.relayHealthEquivocations = mapFromEntries(item.relayHealthEquivocations || [], 'relayHealthEquivocations')
+      record.relayHealthEquivocations = mapFromEntries(item.relayHealthEquivocations, 'relayHealthEquivocations')
       for (const [relayId, marker] of record.relayHealthEquivocations) {
         if (!/^[0-9a-f]{64}$/i.test(relayId) || !marker ||
             !Number.isSafeInteger(marker.relayBootEpoch) || marker.relayBootEpoch <= 0 ||
@@ -843,7 +899,7 @@ export class RelayAbsenceAuthority {
           throw new Error('bad persisted relay health equivocation')
         }
       }
-      record.removalEvidence = mapFromEntries(item.removalEvidence || [], 'removalEvidence')
+      record.removalEvidence = mapFromEntries(item.removalEvidence, 'removalEvidence')
       for (const [relayId, evidence] of record.removalEvidence) {
         const checkedEvidence = verifyRelayRemovalEvidence(evidence, {
           now: evidence?.expiresAt || 0,
@@ -863,14 +919,10 @@ export class RelayAbsenceAuthority {
           marker.evidence = retained
         }
       }
-      const persistedHealthHighWater = item.healthIssuedAtHighWater ?? -1
+      const persistedHealthHighWater = item.healthIssuedAtHighWater
       if (!Number.isSafeInteger(persistedHealthHighWater) || persistedHealthHighWater < -1) {
         throw new Error('bad persisted relay health high-water')
       }
-      // State version 1 snapshots created before artifact 1.2.0 have no
-      // explicit ordering high-water. Derive it from the relay's signed own
-      // statement so upgrading under a fixed/backward clock cannot replace a
-      // newer durable health artifact with an older one.
       record.healthIssuedAtHighWater = Math.max(
         persistedHealthHighWater,
         record.relayHealth.get(this.relayId)?.issuedAt ?? -1
@@ -879,8 +931,10 @@ export class RelayAbsenceAuthority {
       record.issuedRotation = mapFromEntries(item.issuedRotation, 'issuedRotation')
       record.certificates = mapFromEntries(item.certificates, 'certificates')
       record.rotations = mapFromEntries(item.rotations, 'rotations')
-      record.transitionLocks = mapFromEntries(item.transitionLocks || [], 'transitionLocks')
-      record.replayGuard = new RelayAbsenceReplayGuard(item.replayGuard)
+      record.transitionLocks = mapFromEntries(item.transitionLocks, 'transitionLocks')
+      for (const [tupleKey, lock] of record.transitionLocks) validateTransitionLock(tupleKey, lock)
+      record.replayGuard = new RelayAbsenceReplayGuard(item.replayGuard, { maxEntries: this.maxRetained })
+      if (tables.has(record.tableKey)) throw new Error('duplicate persisted table')
       tables.set(record.tableKey, record)
     }
     this.bootEpoch = data.bootEpoch
@@ -910,7 +964,9 @@ export class RelayAbsenceAuthority {
   }
 
   bindTableLifecycle ({ maxTables, tableActive, tableMember } = {}) {
-    if (Number.isSafeInteger(maxTables) && maxTables > 0) this.maxTables = maxTables
+    if (Number.isSafeInteger(maxTables) && maxTables > 0) {
+      this.maxTables = Math.min(maxTables, RELAY_ABSENCE_MAX_TABLES)
+    }
     if (typeof tableActive === 'function') {
       this.tableActive = tableActive
     }
@@ -952,7 +1008,15 @@ export function createJsonRelayAbsencePersistence (storagePath) {
   return {
     async load () {
       try {
-        return JSON.parse(await readFile(storagePath, 'utf8'))
+        const info = await stat(storagePath)
+        if (!Number.isSafeInteger(info.size) || info.size > RELAY_ABSENCE_MAX_STATE_BYTES) {
+          throw new Error('relay absence state exceeds maximum bytes')
+        }
+        const encoded = await readFile(storagePath, 'utf8')
+        if (b4a.byteLength(encoded) > RELAY_ABSENCE_MAX_STATE_BYTES) {
+          throw new Error('relay absence state exceeds maximum bytes')
+        }
+        return JSON.parse(encoded)
       } catch (err) {
         if (err?.code === 'ENOENT') return null
         throw err
@@ -966,10 +1030,14 @@ export function createJsonRelayAbsencePersistence (storagePath) {
       const tmp = join(dir, basename(storagePath) + '.tmp-' + b4a.toString(suffix, 'hex'))
       let handle = null
       try {
+        const encoded = JSON.stringify(snapshot, null, 2)
+        if (b4a.byteLength(encoded) > RELAY_ABSENCE_MAX_STATE_BYTES) {
+          throw new Error('relay absence state exceeds maximum bytes')
+        }
         // bare-fs FileHandle intentionally exposes write(), not Node's
         // FileHandle.writeFile(). Use the common top-level API, then reopen the
         // completed file solely to establish the durability barrier.
-        await writeFile(tmp, JSON.stringify(snapshot, null, 2), { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+        await writeFile(tmp, encoded, { encoding: 'utf8', flag: 'wx', mode: 0o600 })
         handle = await open(tmp, 'r+')
         await handle.sync()
         await handle.close()
@@ -1012,7 +1080,7 @@ async function syncDirectory (directory) {
   }
 }
 
-function newTableRecord (tableKey) {
+function newTableRecord (tableKey, maxRetained = RELAY_ABSENCE_MAX_RETAINED) {
   return {
     tableKey,
     config: null,
@@ -1029,7 +1097,7 @@ function newTableRecord (tableKey) {
     certificates: new Map(),
     rotations: new Map(),
     transitionLocks: new Map(),
-    replayGuard: new RelayAbsenceReplayGuard()
+    replayGuard: new RelayAbsenceReplayGuard(undefined, { maxEntries: maxRetained })
   }
 }
 
@@ -1081,6 +1149,104 @@ function sameRotationContext (a, b) {
     if (a[key] !== b[key]) return false
   }
   return JSON.stringify(a.nextRelayIds) === JSON.stringify(b.nextRelayIds)
+}
+
+function lockedSuccessorMatches (request, lock) {
+  try {
+    return relayRotationTupleKey(request) === lock.tupleKey &&
+      relayRotationSuccessorFingerprint(request) === lock.successorFingerprint
+  } catch {
+    return false
+  }
+}
+
+function pruneExpiredTransitionRequests (record, now) {
+  for (const [tupleKey, lock] of record.transitionLocks) {
+    if (lock.request && lock.request.expiresAt < now) {
+      record.transitionLocks.set(tupleKey, {
+        ...lock,
+        requestFingerprint: null,
+        request: null,
+        approval: null
+      })
+    }
+  }
+}
+
+function assertPersistedTableBounds (item, authority) {
+  assertExactFields(item, TABLE_STATE_KEYS, 'persisted relay absence table')
+  if (jsonBytes(item) > RELAY_ABSENCE_MAX_TABLE_STATE_BYTES) {
+    throw new Error('persisted relay absence table exceeds maximum bytes')
+  }
+  assertArrayLimit(item.leaseHighWater, authority.maxLeaseStreams, 'leaseHighWater')
+  assertArrayLimit(item.leases, authority.maxLeaseStreams, 'leases')
+  assertArrayLimit(item.relayHealth, RELAY_ABSENCE_MAX_CATALOGUE_RELAYS, 'relayHealth')
+  assertArrayLimit(item.relayHealthEquivocations, RELAY_ABSENCE_MAX_CATALOGUE_RELAYS, 'relayHealthEquivocations')
+  assertArrayLimit(item.removalEvidence, RELAY_ABSENCE_MAX_CATALOGUE_RELAYS, 'removalEvidence')
+  assertArrayLimit(item.issuedAbsence, authority.maxRetained, 'issuedAbsence')
+  assertArrayLimit(item.issuedRotation, authority.maxRetained, 'issuedRotation')
+  assertArrayLimit(item.certificates, authority.maxRetained, 'certificates')
+  assertArrayLimit(item.rotations, authority.maxRetained, 'rotations')
+  assertArrayLimit(item.transitionLocks, authority.maxRetained, 'transitionLocks')
+}
+
+function assertArrayLimit (value, max, name) {
+  if (!Array.isArray(value)) throw new Error('bad persisted ' + name)
+  if (value.length > max) throw new Error('persisted ' + name + ' exceeds configured limit')
+}
+
+function assertExactFields (value, fields, name) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(name + ' must be an object')
+  const keys = Object.keys(value)
+  const expected = new Set(fields)
+  if (keys.length !== fields.length || keys.some(key => !expected.has(key))) {
+    throw new Error(name + ' has unknown or missing field')
+  }
+}
+
+function validateTransitionLock (tupleKey, lock) {
+  if (!/^[0-9a-f]{64}$/i.test(tupleKey)) throw new Error('bad persisted transition lock key')
+  const fields = [
+    'tupleKey',
+    'successorFingerprint',
+    'requestFingerprint',
+    'request',
+    'approval',
+    'certificateFingerprint',
+    'lockedAt'
+  ]
+  assertExactFields(lock, fields, 'persisted transition lock')
+  if (lock.tupleKey !== tupleKey || !/^[0-9a-f]{64}$/i.test(lock.successorFingerprint) ||
+      !Number.isSafeInteger(lock.lockedAt) || lock.lockedAt < 0) {
+    throw new Error('bad persisted transition lock')
+  }
+  if (lock.certificateFingerprint != null && !/^[0-9a-f]{64}$/i.test(lock.certificateFingerprint)) {
+    throw new Error('bad persisted transition certificate fingerprint')
+  }
+  if (lock.request == null) {
+    if (lock.requestFingerprint != null || lock.approval != null) throw new Error('partial persisted transition request')
+    return
+  }
+  if (!/^[0-9a-f]{64}$/i.test(lock.requestFingerprint) ||
+      artifactFingerprint(lock.request) !== lock.requestFingerprint ||
+      relayRotationTupleKey(lock.request) !== tupleKey ||
+      relayRotationSuccessorFingerprint(lock.request) !== lock.successorFingerprint) {
+    throw new Error('bad persisted transition request')
+  }
+  if (lock.approval != null) {
+    if (!lock.approval || typeof lock.approval !== 'object' ||
+        lock.approval.requestFingerprint !== lock.requestFingerprint ||
+        artifactFingerprint(lock.approval.request) !== lock.requestFingerprint) {
+      throw new Error('bad persisted transition approval')
+    }
+  }
+}
+
+function jsonBytes (value) {
+  let encoded
+  try { encoded = JSON.stringify(value) } catch { throw new Error('relay absence state must be JSON-compatible') }
+  if (encoded === undefined) throw new Error('relay absence state must be JSON-compatible')
+  return b4a.byteLength(encoded)
 }
 
 function sortedEntries (map) {
