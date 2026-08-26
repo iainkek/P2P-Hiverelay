@@ -47,6 +47,10 @@ Concretely the relay provides:
    statements bind relay boot epochs; a surviving 2-of-3 quorum may atomically
    rotate an outage to an approved independent replacement. Fewer than two
    healthy relays returns a named paused result and never lowers the threshold.
+   `getRelayAbsenceHealth` signs positive only from the runtime-owned live
+   swarm, flushed server-discovery announcement, and fresh Node health monitor;
+   callers cannot supply status. Catalogue operator and failure-domain labels
+   remain table-authority assertions, not independently verified identities.
 
 Control changes publish on the exact service topic
 `poker/control/<tableKey>`. Consumers feature-detect `createAuthorized`,
@@ -58,7 +62,7 @@ Presence consumers feature-detect `announcePresence` and `getPresence`. Its
 it as a poker hand, seat, action, or balance.
 
 Certified-absence consumers feature-detect `configureRelayAbsence`,
-`announceLivenessLease`, `requestAbsenceAttestation`, and
+`getRelayAbsenceHealth`, `announceLivenessLease`, `requestAbsenceAttestation`, and
 `applyRelayRotation`. Exact schemas, verifier requirements, release evidence,
 and downstream pinning steps are in
 [`docs/P2POKER-RELAY-ABSENCE-V1.md`](../../../../docs/P2POKER-RELAY-ABSENCE-V1.md).

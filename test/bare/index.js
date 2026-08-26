@@ -37,6 +37,7 @@ test('bare: BareRelay constructs with real bare-* modules loaded', async (t) => 
   t.is(relay.running, false, 'not running before start()')
   t.is(typeof relay.start, 'function', 'has start()')
   t.is(typeof relay.stop, 'function', 'has stop()')
+  t.is(typeof relay.getRelayAbsenceHealth, 'function', 'has runtime-owned relay absence health probe')
   t.is(relay.config.acceptMode, 'open', 'Bare default accept mode is open')
   t.is(relay.config.enableSeeding, true, 'seeding enabled by default')
   t.is(relay.config.catalogSync, true, 'catalog sync enabled by default')
@@ -62,6 +63,26 @@ test('bare: accept-mode resolver is deterministic under Bare', async (t) => {
     relay.config.acceptMode = acceptMode
     t.is(relay._resolveAcceptMode(), expect, `acceptMode ${acceptMode} resolves to ${expect}`)
   }
+})
+
+test('bare: relay absence health probe requires running, live, flushed server discovery', async (t) => {
+  const { BareRelay } = await import('p2p-hiverelay/core/relay-node/bare-relay.js')
+  const relay = new BareRelay({ storage: '/tmp/bare-rt-health-' + Date.now() })
+  t.absent((await relay.getRelayAbsenceHealth()).healthy, 'not running is negative')
+  relay.running = true
+  relay.swarm = { destroyed: false, flush: async () => {} }
+  relay._discovery = { destroyed: false }
+  relay._relayDiscoveryFlushed = true
+  t.ok((await relay.getRelayAbsenceHealth()).healthy, 'live flushed server announce is positive')
+  relay._relayDiscoveryFlushed = false
+  relay.swarm.flush = async () => { throw new Error('flush failed') }
+  t.absent((await relay.getRelayAbsenceHealth()).healthy, 'failed discovery flush is negative')
+  relay._relayDiscoveryFlushed = true
+  relay.swarm.destroyed = true
+  t.absent((await relay.getRelayAbsenceHealth()).healthy, 'destroyed swarm is negative')
+  relay._relayAbsenceStopping = true
+  relay.swarm.destroyed = false
+  t.absent((await relay.getRelayAbsenceHealth()).healthy, 'stopping is negative')
 })
 
 test('bare: relay absence client verifier and restart-safe authority share the Node wire schema', async (t) => {
@@ -157,7 +178,12 @@ test('bare: relay absence filesystem persistence syncs generations and invalidat
       expiresAt: now + 120_000,
       nonce: '92'.repeat(32)
     }, table, catalogue, { now })
-    const first = new RelayAbsenceAuthority({ keyPair: relays[0], persistencePath, now: () => now })
+    const first = new RelayAbsenceAuthority({
+      keyPair: relays[0],
+      persistencePath,
+      now: () => now,
+      healthProbe: () => ({ healthy: true, discoveryCapable: true })
+    })
     await first.start()
     await first.configure({ config, catalogue })
     await first.createHealth({ tableKey: config.tableKey })
@@ -170,7 +196,7 @@ test('bare: relay absence filesystem persistence syncs generations and invalidat
     const second = new RelayAbsenceAuthority({ keyPair: relays[0], persistencePath, now: () => now + 1 })
     await second.start()
     t.is(second.bootEpoch, firstBoot + 1, 'filesystem restart increments the Bare boot epoch')
-    t.is(second.getCurrentHealth({ tableKey: config.tableKey }).reason, 'current-health-unavailable', 'boot increment invalidates persisted self-health')
+    t.is((await second.getCurrentHealth({ tableKey: config.tableKey })).reason, 'current-health-unavailable', 'boot increment invalidates persisted self-health')
     await second.stop()
   } finally {
     await fs.rm(root, { recursive: true, force: true })

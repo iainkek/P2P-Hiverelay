@@ -39,6 +39,9 @@ import {
 export const RELAY_ABSENCE_STATE_VERSION = 1
 export const RELAY_ABSENCE_STATE_FILE = 'poker-relay-absence-state.json'
 export const RELAY_ABSENCE_MAX_RETAINED = 256
+export const RELAY_ABSENCE_MAX_LEASE_STREAMS = 4096
+
+const SERIALIZED = Symbol('relay-absence-serialized-operation')
 
 export class RelayAbsenceAuthority {
   constructor (opts = {}) {
@@ -49,6 +52,9 @@ export class RelayAbsenceAuthority {
       ? opts.maxRetained
       : RELAY_ABSENCE_MAX_RETAINED
     this.maxTables = Number.isSafeInteger(opts.maxTables) && opts.maxTables > 0 ? opts.maxTables : 1024
+    this.maxLeaseStreams = Number.isSafeInteger(opts.maxLeaseStreams) && opts.maxLeaseStreams > 0
+      ? opts.maxLeaseStreams
+      : RELAY_ABSENCE_MAX_LEASE_STREAMS
     this.healthProbe = typeof opts.healthProbe === 'function' ? opts.healthProbe : null
     this.tableActive = typeof opts.tableActive === 'function' ? opts.tableActive : null
     this._now = typeof opts.now === 'function' ? opts.now : Date.now
@@ -59,10 +65,12 @@ export class RelayAbsenceAuthority {
     this.started = false
     this.tables = new Map()
     this._context = null
-    this._transitionWrites = new Map()
+    this._operationTail = Promise.resolve()
+    this.persistenceFaulted = false
   }
 
-  async start (context = {}) {
+  async start (context = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.start(context, SERIALIZED))
     if (this.started) throw new Error('RelayAbsenceAuthority already started')
     this.keyPair = this.keyPair || context.node?.keyPair || context.node?.swarm?.keyPair || null
     requireKeyPair(this.keyPair)
@@ -84,25 +92,40 @@ export class RelayAbsenceAuthority {
     const snapshot = await this.persistence.load()
     if (snapshot) this._hydrate(snapshot)
     this.bootEpoch++
-    for (const record of this.tables.values()) record.relayHealth.delete(this.relayId)
+    for (const record of this.tables.values()) {
+      record.relayHealth.delete(this.relayId)
+      record.relayHealthEquivocations.delete(this.relayId)
+    }
     this.started = true
     try {
       await this._save()
+      this.persistenceFaulted = false
     } catch (err) {
       this.started = false
+      this.persistenceFaulted = true
       throw new Error('RelayAbsenceAuthority startup persistence failed: ' + message(err))
     }
     return Object.freeze({ ok: true, relayId: this.relayId, relayBootEpoch: this.bootEpoch })
   }
 
-  async stop () {
+  async stop (serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.stop(SERIALIZED))
     if (!this.started) return
-    this._prune()
-    await this._save()
-    this.started = false
+    const before = this._stateData()
+    try {
+      this._prune()
+      await this._save()
+      this.started = false
+    } catch (err) {
+      try { this._hydrateData(before) } catch {}
+      this.started = false
+      this.persistenceFaulted = true
+      throw err
+    }
   }
 
-  async configure (args = {}) {
+  async configure (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.configure(args, SERIALIZED))
     this._assertStarted()
     const now = this._time(args.now)
     const checked = verifyAbsenceConfig(args.config, { catalogue: args.catalogue, now })
@@ -139,7 +162,8 @@ export class RelayAbsenceAuthority {
     return { ok: true, configured: true, roster: record.roster, relayBootEpoch: this.bootEpoch }
   }
 
-  async createHealth (args = {}) {
+  async createHealth (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.createHealth(args, SERIALIZED))
     this._assertStarted()
     if (Object.prototype.hasOwnProperty.call(args, 'healthy') || Object.prototype.hasOwnProperty.call(args, 'discoveryCapable')) {
       return diagnostic('relay-health', 'probe', 'caller-health-override', { paused: true })
@@ -161,12 +185,13 @@ export class RelayAbsenceAuthority {
       expiresAt: args.expiresAt ?? (now + RELAY_ABSENCE_DEFAULT_HEALTH_TTL_MS),
       nonce: args.nonce
     }, this.keyPair, { now })
-    const observed = await this.observeHealth({ health, now })
+    const observed = await this.observeHealth({ health, now }, SERIALIZED)
     if (!observed.ok) return observed
     return { ok: true, health }
   }
 
-  getCurrentHealth (args = {}) {
+  async getCurrentHealth (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.getCurrentHealth(args, SERIALIZED))
     this._assertStarted()
     const record = this.tables.get(String(args.tableKey || '').toLowerCase())
     if (!record) return diagnostic('relay-health', 'lookup', 'no-such-table', { paused: true })
@@ -179,7 +204,8 @@ export class RelayAbsenceAuthority {
     return { ok: true, health: checked.artifact }
   }
 
-  async observeHealth (args = {}) {
+  async observeHealth (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.observeHealth(args, SERIALIZED))
     this._assertStarted()
     const now = this._time(args.now)
     const tableKey = String(args.health?.tableKey || '').toLowerCase()
@@ -193,18 +219,37 @@ export class RelayAbsenceAuthority {
       return diagnostic('relay-health', 'catalogue', 'unknown-relay', { paused: true })
     }
     const prior = record.relayHealth.get(health.relayId)
-    if (prior && (health.relayBootEpoch < prior.relayBootEpoch ||
-        (health.relayBootEpoch === prior.relayBootEpoch && health.issuedAt <= prior.issuedAt))) {
-      return diagnostic('relay-health', 'sequence', 'stale-relay-health', { paused: true })
+    const equivocation = record.relayHealthEquivocations.get(health.relayId)
+    const priorPosition = prior || equivocation
+    if (priorPosition) {
+      const position = compareHealthPosition(health, priorPosition)
+      if (position < 0) return diagnostic('relay-health', 'sequence', 'stale-relay-health', { paused: true })
+      if (position === 0) {
+        if (prior && artifactFingerprint(prior) === artifactFingerprint(health)) {
+          return { ok: true, relayId: health.relayId, relayBootEpoch: health.relayBootEpoch, observed: false }
+        }
+        if (equivocation) return diagnostic('relay-health', 'sequence', 'relay-health-equivocation', { paused: true })
+        const before = this._stateData()
+        record.relayHealth.delete(health.relayId)
+        record.relayHealthEquivocations.set(health.relayId, {
+          relayBootEpoch: health.relayBootEpoch,
+          issuedAt: health.issuedAt
+        })
+        const saved = await this._commitOrRollback(before, 'relay-health-equivocation')
+        if (!saved.ok) return saved
+        return diagnostic('relay-health', 'sequence', 'relay-health-equivocation', { paused: true })
+      }
     }
     const before = this._stateData()
     record.relayHealth.set(health.relayId, health)
+    record.relayHealthEquivocations.delete(health.relayId)
     const saved = await this._commitOrRollback(before, 'relay-health')
     if (!saved.ok) return saved
     return { ok: true, relayId: health.relayId, relayBootEpoch: health.relayBootEpoch }
   }
 
-  async acceptLease (args = {}) {
+  async acceptLease (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.acceptLease(args, SERIALIZED))
     this._assertStarted()
     const now = this._time(args.now)
     const tableKey = String(args.lease?.tableKey || '').toLowerCase()
@@ -227,6 +272,9 @@ export class RelayAbsenceAuthority {
     if (highWater != null && lease.leaseSeq <= highWater) {
       return diagnostic('liveness-lease', 'sequence', 'stale-lease-sequence', { paused: true })
     }
+    if (highWater == null && record.leaseHighWater.size >= this.maxLeaseStreams) {
+      return diagnostic('liveness-lease', 'capacity', 'max-lease-streams', { paused: true })
+    }
     const before = this._stateData()
     record.leaseHighWater.set(key, lease.leaseSeq)
     record.leases.set(key, lease)
@@ -241,7 +289,8 @@ export class RelayAbsenceAuthority {
     }
   }
 
-  async issueAbsenceAttestation (args = {}) {
+  async issueAbsenceAttestation (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.issueAbsenceAttestation(args, SERIALIZED))
     this._assertStarted()
     const now = this._time(args.now)
     const tableKey = String(args.request?.tableKey || '').toLowerCase()
@@ -307,7 +356,8 @@ export class RelayAbsenceAuthority {
     return { ok: true, attestation, requestFingerprint }
   }
 
-  getAbsenceAttestation (args = {}) {
+  async getAbsenceAttestation (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.getAbsenceAttestation(args, SERIALIZED))
     this._assertStarted()
     const record = this.tables.get(String(args.tableKey || '').toLowerCase())
     if (!record) return diagnostic('absence', 'lookup', 'no-such-table')
@@ -316,7 +366,8 @@ export class RelayAbsenceAuthority {
     return { ok: true, attestation: item.attestation }
   }
 
-  async retainAbsenceCertificate (args = {}) {
+  async retainAbsenceCertificate (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.retainAbsenceCertificate(args, SERIALIZED))
     this._assertStarted()
     const now = this._time(args.now)
     const tableKey = String(args.certificate?.request?.tableKey || '').toLowerCase()
@@ -347,7 +398,8 @@ export class RelayAbsenceAuthority {
     return { ok: true, certificateFingerprint: checked.fingerprint }
   }
 
-  getAbsenceCertificate (args = {}) {
+  async getAbsenceCertificate (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.getAbsenceCertificate(args, SERIALIZED))
     this._assertStarted()
     const record = this.tables.get(String(args.tableKey || '').toLowerCase())
     if (!record) return diagnostic('absence', 'lookup', 'no-such-table')
@@ -356,7 +408,8 @@ export class RelayAbsenceAuthority {
     return { ok: true, certificate }
   }
 
-  async approveRotation (args = {}) {
+  async approveRotation (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.approveRotation(args, SERIALIZED))
     this._assertStarted()
     const now = this._time(args.now)
     const tableKey = String(args.request?.tableKey || '').toLowerCase()
@@ -372,11 +425,6 @@ export class RelayAbsenceAuthority {
       return diagnostic('relay-roster', 'rotation-request', reason(err), { paused: true })
     }
     const existingLock = record.transitionLocks.get(tupleKey)
-    const pendingWrite = this._transitionWrites.get(tupleKey)
-    if (pendingWrite) {
-      await pendingWrite
-      return this.approveRotation(args)
-    }
     if (existingLock && existingLock.successorFingerprint !== successorFingerprint) {
       return diagnostic('relay-roster', 'transition-lock', 'conflicting-successor', { paused: true })
     }
@@ -461,19 +509,13 @@ export class RelayAbsenceAuthority {
       lockedAt: now
     })
     trimMap(record.issuedRotation, this.maxRetained)
-    const write = this._commitOrRollback(before, 'rotation-approval')
-    this._transitionWrites.set(tupleKey, write)
-    let saved
-    try {
-      saved = await write
-    } finally {
-      if (this._transitionWrites.get(tupleKey) === write) this._transitionWrites.delete(tupleKey)
-    }
+    const saved = await this._commitOrRollback(before, 'rotation-approval')
     if (!saved.ok) return saved
     return { ok: true, approval, request, requestFingerprint }
   }
 
-  async applyRotation (args = {}) {
+  async applyRotation (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.applyRotation(args, SERIALIZED))
     this._assertStarted()
     const now = this._time(args.now)
     const tableKey = String(args.certificate?.request?.tableKey || '').toLowerCase()
@@ -494,11 +536,6 @@ export class RelayAbsenceAuthority {
       successorFingerprint = relayRotationSuccessorFingerprint(args.certificate?.request)
     } catch (err) {
       return diagnostic('relay-roster', 'rotation-certificate', reason(err), { paused: true })
-    }
-    const pendingWrite = this._transitionWrites.get(tupleKey)
-    if (pendingWrite) {
-      await pendingWrite
-      return this.applyRotation(args)
     }
     const existingLock = existingRecord.transitionLocks.get(tupleKey)
     if (existingLock && existingLock.successorFingerprint !== successorFingerprint) {
@@ -550,20 +587,15 @@ export class RelayAbsenceAuthority {
     // pre-rotation health proof. Clear them atomically so the new epoch pauses
     // until active relays publish health bound to the new tuple.
     record.relayHealth = new Map()
+    record.relayHealthEquivocations = new Map()
     trimMap(record.rotations, this.maxRetained)
-    const write = this._commitOrRollback(before, 'rotation-apply')
-    this._transitionWrites.set(tupleKey, write)
-    let saved
-    try {
-      saved = await write
-    } finally {
-      if (this._transitionWrites.get(tupleKey) === write) this._transitionWrites.delete(tupleKey)
-    }
+    const saved = await this._commitOrRollback(before, 'rotation-apply')
     if (!saved.ok) return saved
     return { ok: true, roster: checked.roster, certificateFingerprint: checked.fingerprint }
   }
 
-  rosterStatus (args = {}) {
+  async rosterStatus (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.rosterStatus(args, SERIALIZED))
     this._assertStarted()
     const now = this._time(args.now)
     const recordResult = this._activeTable(args.tableKey, now)
@@ -582,8 +614,9 @@ export class RelayAbsenceAuthority {
     }
   }
 
-  diagnostics (args = {}) {
-    const status = this.rosterStatus(args)
+  async diagnostics (args = {}, serialized) {
+    if (serialized !== SERIALIZED) return this._serialize(() => this.diagnostics(args, SERIALIZED))
+    const status = await this.rosterStatus(args, SERIALIZED)
     return redactRelayAbsenceResult({
       ok: status.ok,
       paused: status.paused,
@@ -615,8 +648,25 @@ export class RelayAbsenceAuthority {
       try { this._hydrateData(before) } catch (restoreErr) {
         this._log('relay-absence-rollback-error', { stage, error: message(restoreErr) })
       }
+      // The save may have failed before or after atomic rename. Do not let an
+      // older in-memory rollback overwrite a possibly newer durable snapshot.
+      // A fresh start must reload and advance the signed durable generation.
+      this.started = false
+      this.persistenceFaulted = true
       this._log('relay-absence-persist-error', { stage, error: message(err) })
       return diagnostic('relay-absence', stage, 'persistence-failed', { paused: true })
+    }
+  }
+
+  async _serialize (operation) {
+    const prior = this._operationTail
+    let release
+    this._operationTail = new Promise(resolve => { release = resolve })
+    await prior
+    try {
+      return await operation()
+    } finally {
+      release()
     }
   }
 
@@ -644,6 +694,7 @@ export class RelayAbsenceAuthority {
       leaseHighWater: sortedEntries(record.leaseHighWater),
       leases: sortedEntries(record.leases),
       relayHealth: sortedEntries(record.relayHealth),
+      relayHealthEquivocations: sortedEntries(record.relayHealthEquivocations),
       issuedAbsence: sortedEntries(record.issuedAbsence),
       issuedRotation: sortedEntries(record.issuedRotation),
       certificates: sortedEntries(record.certificates),
@@ -703,7 +754,18 @@ export class RelayAbsenceAuthority {
       record.roster = roster
       record.leaseHighWater = mapFromEntries(item.leaseHighWater, 'leaseHighWater')
       record.leases = mapFromEntries(item.leases, 'leases')
+      if (record.leaseHighWater.size > this.maxLeaseStreams || record.leases.size > this.maxLeaseStreams) {
+        throw new Error('persisted lease streams exceed configured limit')
+      }
       record.relayHealth = mapFromEntries(item.relayHealth, 'relayHealth')
+      record.relayHealthEquivocations = mapFromEntries(item.relayHealthEquivocations || [], 'relayHealthEquivocations')
+      for (const [relayId, marker] of record.relayHealthEquivocations) {
+        if (!/^[0-9a-f]{64}$/i.test(relayId) || !marker ||
+            !Number.isSafeInteger(marker.relayBootEpoch) || marker.relayBootEpoch <= 0 ||
+            !Number.isSafeInteger(marker.issuedAt) || marker.issuedAt < 0) {
+          throw new Error('bad persisted relay health equivocation')
+        }
+      }
       record.issuedAbsence = mapFromEntries(item.issuedAbsence, 'issuedAbsence')
       record.issuedRotation = mapFromEntries(item.issuedRotation, 'issuedRotation')
       record.certificates = mapFromEntries(item.certificates, 'certificates')
@@ -725,7 +787,10 @@ export class RelayAbsenceAuthority {
   }
 
   _assertStarted () {
-    if (!this.started) throw new Error('RelayAbsenceAuthority not started')
+    if (!this.started) {
+      const suffix = this.persistenceFaulted ? ' (persistence recovery required)' : ''
+      throw new Error('RelayAbsenceAuthority not started' + suffix)
+    }
   }
 
   _time (value) {
@@ -744,16 +809,29 @@ export class RelayAbsenceAuthority {
 
   async _probeHealth () {
     if (this.healthProbe) {
-      return this.healthProbe({
-        relayId: this.relayId,
-        relayBootEpoch: this.bootEpoch,
-        context: this._context
-      })
+      try {
+        return await this.healthProbe({
+          relayId: this.relayId,
+          relayBootEpoch: this.bootEpoch,
+          context: this._context
+        })
+      } catch {
+        return { healthy: false, discoveryCapable: false }
+      }
     }
     const node = this._context?.node
-    const swarm = node?.swarm
-    const healthy = this.started && node?.started !== false && swarm?.destroyed !== true
-    return { healthy, discoveryCapable: healthy }
+    if (!node || typeof node.getRelayAbsenceHealth !== 'function') {
+      return { healthy: false, discoveryCapable: false }
+    }
+    try {
+      const health = await node.getRelayAbsenceHealth()
+      if (!health || typeof health.healthy !== 'boolean' || typeof health.discoveryCapable !== 'boolean') {
+        return { healthy: false, discoveryCapable: false }
+      }
+      return health
+    } catch {
+      return { healthy: false, discoveryCapable: false }
+    }
   }
 }
 
@@ -831,6 +909,7 @@ function newTableRecord (tableKey) {
     leaseHighWater: new Map(),
     leases: new Map(),
     relayHealth: new Map(),
+    relayHealthEquivocations: new Map(),
     issuedAbsence: new Map(),
     issuedRotation: new Map(),
     certificates: new Map(),
@@ -849,6 +928,11 @@ function leaseMatchesRequest (lease, request) {
     if (lease[key] !== request[key]) return false
   }
   return lease.issuedAt === request.leaseIssuedAt && lease.expiresAt === request.leaseExpiresAt
+}
+
+function compareHealthPosition (a, b) {
+  if (a.relayBootEpoch !== b.relayBootEpoch) return a.relayBootEpoch - b.relayBootEpoch
+  return a.issuedAt - b.issuedAt
 }
 
 function sameRoster (a, b) {

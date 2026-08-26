@@ -19,7 +19,8 @@ const keyPair = deterministicKeyPair(seedByte)
 const authority = new RelayAbsenceAuthority({
   keyPair,
   persistence: createJsonRelayAbsencePersistence(persistencePath),
-  now: () => clock
+  now: () => clock,
+  healthProbe: () => ({ healthy: true, discoveryCapable: true })
 })
 const poker = new PokerApp({ absenceAuthority: authority, reaperIntervalMs: 60 * 60 * 1000 })
 const registry = new ServiceRegistry()

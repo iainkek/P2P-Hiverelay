@@ -17,9 +17,11 @@ The packages are versioned in lockstep.
   current-roster relays can attest the same expired lease context after the
   default 60-second grace; one relay, mixed contexts, stale boot/roster epochs,
   replay, early issuance, and newer leases fail closed. Relay health is signed
-  and short-lived, derived only from internal relay probes, and persistence
-  retains monotonic high-water marks across a boot epoch increment while
-  invalidating stale self-health. Rotation is pre-authorized by signed grace,
+  and short-lived, derived only from runtime-owned Node/Bare readiness probes,
+  and newest health is reduced before status filtering with equal-position
+  equivocation failing closed. Globally serialized persistence retains
+  monotonic high-water marks across a boot epoch increment, fail-stops after an
+  uncertain write, and invalidates stale self-health. Rotation is pre-authorized by signed grace,
   deterministic priority, operator, and failure-domain policy: both survivors
   must retain the same expired removed-health fingerprint, and a durable lock
   permits only one successor per exact current tuple across restart. Atomic

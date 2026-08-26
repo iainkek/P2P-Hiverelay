@@ -95,6 +95,15 @@ function identityTempPath (keyPath) {
   return keyPath + '.tmp-' + Date.now() + '-' + b4a.toString(suffix, 'hex')
 }
 
+function relayAbsenceHealth (positive, reason, checkedAt) {
+  return Object.freeze({
+    healthy: positive === true,
+    discoveryCapable: positive === true,
+    reason,
+    checkedAt
+  })
+}
+
 const log = {
   info: (...a) => console.log('[info]', ...a),
   warn: (...a) => console.warn('[warn]', ...a),
@@ -136,6 +145,8 @@ export class BareRelay extends EventEmitter {
     this._discovery = null
     this._epochDiscoveryTimer = null
     this._epochDiscoveryTopics = new Map()
+    this._relayDiscoveryFlushed = false
+    this._relayAbsenceStopping = false
     this.federation = null
     // BareRelay has no operator TUI for the review queue; we still expose
     // the same `_pendingRequests` map for symmetry with RelayNode so any
@@ -170,8 +181,45 @@ export class BareRelay extends EventEmitter {
   // work identically on both runtimes.
   get keyPair () { return this.swarm ? this.swarm.keyPair : null }
 
+  /** Bare-runtime equivalent of RelayNode.getRelayAbsenceHealth(). */
+  async getRelayAbsenceHealth () {
+    const now = Date.now()
+    if (!this.running || this._relayAbsenceStopping) return relayAbsenceHealth(false, 'relay-not-running', now)
+    if (!this.swarm || this.swarm.destroyed === true) return relayAbsenceHealth(false, 'swarm-unavailable', now)
+    if (!this._hasRelayServerAnnouncement()) return relayAbsenceHealth(false, 'discovery-announce-not-joined', now)
+    if (!this._relayDiscoveryFlushed) this._relayDiscoveryFlushed = await this._flushRelayDiscovery()
+    if (!this._relayDiscoveryFlushed) return relayAbsenceHealth(false, 'discovery-announce-not-flushed', now)
+    return relayAbsenceHealth(true, 'ok', now)
+  }
+
+  _hasRelayServerAnnouncement () {
+    if (this._discovery && this._discovery.destroyed !== true) return true
+    for (const handle of this._epochDiscoveryTopics.values()) {
+      if (handle && handle.destroyed !== true) return true
+    }
+    return false
+  }
+
+  async _flushRelayDiscovery () {
+    if (!this.swarm || typeof this.swarm.flush !== 'function') return false
+    let timer
+    try {
+      return await Promise.race([
+        this.swarm.flush().then(() => true).catch(() => false),
+        new Promise(resolve => {
+          timer = setTimeout(() => resolve(false), 2000)
+          if (timer.unref) timer.unref()
+        })
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
   async start () {
     if (this.running) throw new Error('already running')
+    this._relayDiscoveryFlushed = false
+    this._relayAbsenceStopping = false
 
     log.info('BareRelay starting…')
     log.info('  storage:', this.config.storage)
@@ -395,13 +443,7 @@ export class BareRelay extends EventEmitter {
     }
 
     // Bound flush — don't hang indefinitely if no peers
-    await Promise.race([
-      this.swarm.flush().catch(() => {}),
-      new Promise(resolve => {
-        const t = setTimeout(resolve, 2000)
-        if (t.unref) t.unref()
-      })
-    ])
+    this._relayDiscoveryFlushed = (await this._flushRelayDiscovery()) && this._hasRelayServerAnnouncement()
 
     // 9. Replay any previously-seeded apps from the registry
     if (this.config.enableSeeding) {
@@ -423,6 +465,8 @@ export class BareRelay extends EventEmitter {
 
   async stop () {
     if (!this.running) return
+    this._relayAbsenceStopping = true
+    this._relayDiscoveryFlushed = false
     log.info('BareRelay stopping…')
 
     if (this._epochDiscoveryTimer) { clearInterval(this._epochDiscoveryTimer); this._epochDiscoveryTimer = null }

@@ -27,6 +27,11 @@ coordinator selection, or settlement.
 RPC failure, peer ballots, local timestamps, transport partitions, and silence
 are never absence proof. If fewer than two fresh, discovery-capable roster
 relays are available, `relay-quorum-unavailable` is returned with `paused: true`.
+Health input is reduced per relay by newest `(relayBootEpoch, issuedAt)` before
+`healthy` or `discoveryCapable` is inspected. A newer negative statement always
+overrides an older positive one. Different valid statements at the same newest
+position are equivocation and remove that relay from authority until a strictly
+newer statement arrives; input order cannot change the result.
 
 ## Current roster and rotation
 
@@ -61,13 +66,25 @@ then fail closed.
 state envelope at `<relay storage>/poker-relay-absence-state.json`. A write uses
 an owner-only random temporary file, synchronizes it, atomically renames it, and
 synchronizes the containing directory where the runtime supports directory
-handles. Failed writes roll the in-memory mutation back and remove the
-temporary file. A successful start increments the persisted boot epoch and
+handles. Because a filesystem error may occur either before or after atomic
+rename, a failed write rolls the in-memory mutation back **and stops the
+authority**. It cannot write again until a fresh start reloads the signed
+durable generation; this prevents an old rollback snapshot from overwriting a
+newer renamed transition or lease high-water. Temporary files are removed when
+possible. A successful start increments the persisted boot epoch and
 invalidates this relay's persisted self-health before serving requests. The
 relay must publish a new internally probed health statement before its new boot
 can participate. Per-table/player/session lease high-water marks and tuple
 transition locks survive the increment. A corrupt, foreign-identity, invalidly
 signed, or non-generated state file aborts authority startup.
+
+All authority operations, including reads, are globally serialized from state
+inspection through mutation, persistence, and rollback. A read therefore never
+observes an in-memory transition which has not committed. Per table, lease
+streams and their non-evicting high-water marks have a hard configured bound
+(default 4096). At capacity, existing streams may advance but a new stream
+fails closed with `max-lease-streams`; an active context is never silently
+evicted to admit another one.
 
 Certificate consumers must persist `RelayAbsenceReplayGuard.snapshot()` with
 their own deterministic table state and call `verifyAbsenceCertificate` with
@@ -113,8 +130,9 @@ import {
 The `poker` service advertises:
 
 ```text
-configureRelayAbsence        publishRelayHealth
-publishCurrentRelayHealth    getCurrentRelayHealth
+configureRelayAbsence        getRelayAbsenceHealth
+publishRelayHealth           publishCurrentRelayHealth
+getCurrentRelayHealth
 observeRelayHealth           announceLivenessLease
 requestAbsenceAttestation    getAbsenceAttestation
 retainAbsenceCertificate     getAbsenceCertificate
@@ -122,10 +140,15 @@ getRelayRoster               getRelayAbsenceDiagnostics
 approveRelayRotation         applyRelayRotation
 ```
 
-`publishRelayHealth` is retained as a compatibility name, but rejects caller-
-supplied `healthy` or `discoveryCapable` values. It and
-`publishCurrentRelayHealth` sign only the server's internal availability and
-discovery probe; `getCurrentRelayHealth` reads the current unexpired statement.
+`getRelayAbsenceHealth` is the canonical Node/Bare signing API.
+`publishRelayHealth` and `publishCurrentRelayHealth` are retained as
+compatibility names, but reject caller-supplied `healthy` or
+`discoveryCapable` values. A positive statement is signed only when the relay
+runtime is running, its swarm is live, a server-side discovery announcement is
+joined and successfully flushed, and (on Node, where available) HealthMonitor
+is running with a fresh healthy sample. Missing, stopped, stale, malformed, or
+throwing probes can produce only a negative statement. `getCurrentRelayHealth`
+reads the current unexpired statement.
 The RPC adapter also strips caller-supplied test clocks. Production issuance
 always uses the relay authority clock. Authority requires signed current health
 for every boot decision; there is no untracked-boot downgrade. Configurations

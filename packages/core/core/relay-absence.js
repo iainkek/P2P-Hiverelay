@@ -616,6 +616,45 @@ export function normalizeRelayHealth (health, opts = {}) {
   return Object.freeze(out)
 }
 
+/**
+ * Reduce an unordered set of signed health statements to one authoritative
+ * statement per relay. Ordering is exclusively `(relayBootEpoch, issuedAt)`;
+ * health flags are deliberately considered only after the newest position is
+ * selected. Two different, valid statements at the same newest position are
+ * equivocation and remove that relay from the result until a strictly newer
+ * statement is observed. This makes the reduction deterministic regardless
+ * of transport or replay order.
+ */
+export function reduceRelayHealth (relayHealth, opts = {}) {
+  const positions = new Map()
+  for (const statement of Array.isArray(relayHealth) ? relayHealth : []) {
+    const checked = verifyRelayHealth(statement, {
+      now: opts.now,
+      roster: opts.roster,
+      // Freshness is evaluated only after newest-position reduction. If an
+      // expired newer negative were dropped here, an older positive with a
+      // longer TTL could incorrectly resurrect the relay.
+      allowExpired: true
+    })
+    if (!checked.ok) continue
+    const value = checked.artifact
+    const fingerprint = artifactFingerprint(value)
+    const prior = positions.get(value.relayId)
+    if (!prior || healthPositionCompare(value, prior.value) > 0) {
+      positions.set(value.relayId, { value, fingerprint, equivocated: false })
+      continue
+    }
+    const order = healthPositionCompare(value, prior.value)
+    if (order < 0 || fingerprint === prior.fingerprint) continue
+    positions.set(value.relayId, { value: prior.value, fingerprint: prior.fingerprint, equivocated: true })
+  }
+  const reduced = new Map()
+  for (const [relayId, position] of positions) {
+    if (!position.equivocated) reduced.set(relayId, position.value)
+  }
+  return reduced
+}
+
 export function evaluateRelayQuorum ({ roster, relayHealth, catalogue, now = Date.now() } = {}) {
   try {
     roster = relayRosterTuple(roster)
@@ -626,12 +665,10 @@ export function evaluateRelayQuorum ({ roster, relayHealth, catalogue, now = Dat
     if (computeActiveRelayRosterHash(roster.tableKey, roster.relayIds, catalogue) !== roster.activeRelayRosterHash) {
       throw new Error('active relay roster hash mismatch')
     }
+    const reduced = reduceRelayHealth(relayHealth, { now, roster })
     const healthy = new Set()
-    for (const statement of Array.isArray(relayHealth) ? relayHealth : []) {
-      const checked = verifyRelayHealth(statement, { now, roster })
-      if (!checked.ok) continue
-      const value = checked.artifact
-      if (roster.relayIds.includes(value.relayId) && value.healthy && value.discoveryCapable) healthy.add(value.relayId)
+    for (const value of reduced.values()) {
+      if (roster.relayIds.includes(value.relayId) && value.expiresAt >= now && value.healthy && value.discoveryCapable) healthy.add(value.relayId)
     }
     if (healthy.size < RELAY_ABSENCE_QUORUM) {
       return failResult('relay-roster', 'quorum', 'relay-quorum-unavailable', { paused: true, availableRelays: healthy.size })
@@ -667,14 +704,14 @@ export function createRotationRequest (fields, opts = {}) {
   })
   if (!removedHealth) throw new Error('expired removed-relay health evidence required')
   const removeRelayId = removedHealth.relayId
-  const replacementRelayId = deterministicReplacementRelayId(roster, catalogue)
+  const replacementRelayId = deterministicReplacementRelayId(roster, catalogue, removeRelayId)
   const replacementHealth = latestVerifiedHealth(relayHealth, replacementRelayId, { now, roster })
-  if (!replacementHealth || !replacementHealth.healthy || !replacementHealth.discoveryCapable) {
+  if (!replacementHealth || replacementHealth.expiresAt < now || !replacementHealth.healthy || !replacementHealth.discoveryCapable) {
     throw new Error('deterministic replacement is not healthy and discovery-capable')
   }
   const nextRelayIds = normalizeRelayIds(roster.relayIds.filter(id => id !== removeRelayId).concat(replacementRelayId))
   validateRosterIndependence(nextRelayIds, catalogue)
-  validateReplacementIndependence(replacementRelayId, roster.relayIds, catalogue)
+  validateReplacementIndependence(replacementRelayId, roster.relayIds.filter(id => id !== removeRelayId), catalogue)
   const request = {
     domain: RELAY_ABSENCE_DOMAIN,
     version: RELAY_ABSENCE_PROTOCOL_VERSION,
@@ -768,12 +805,15 @@ export function normalizeRotationRequest (request, opts = {}) {
       if (computeActiveRelayRosterHash(roster.tableKey, roster.relayIds, catalogue) !== roster.activeRelayRosterHash) {
         throw new Error('active relay roster hash mismatch')
       }
-      if (deterministicReplacementRelayId(roster, catalogue) !== out.replacementRelayId) {
+      if (deterministicReplacementRelayId(roster, catalogue, out.removeRelayId) !== out.replacementRelayId) {
         throw new Error('non-deterministic replacement')
       }
     }
     validateRosterIndependence(out.nextRelayIds, catalogue)
-    if (opts.roster) validateReplacementIndependence(out.replacementRelayId, relayRosterTuple(opts.roster).relayIds, catalogue)
+    if (opts.roster) {
+      const current = relayRosterTuple(opts.roster)
+      validateReplacementIndependence(out.replacementRelayId, current.relayIds.filter(id => id !== out.removeRelayId), catalogue)
+    }
     const expectedHash = computeActiveRelayRosterHash(out.tableKey, out.nextRelayIds, catalogue)
     if (expectedHash !== out.nextActiveRelayRosterHash) throw new Error('next relay roster hash mismatch')
   }
@@ -1125,20 +1165,10 @@ function assertRosterContext (value, rosterValue) {
 }
 
 function bootEpochFor (relayHealth, relayId, opts = {}) {
-  if (!Array.isArray(relayHealth)) return null
-  let newest = null
-  for (const statement of relayHealth) {
-    const checked = verifyRelayHealth(statement, {
-      now: opts.now,
-      roster: opts.roster,
-      allowExpired: opts.allowExpired
-    })
-    if (!checked.ok || checked.artifact.relayId !== relayId ||
-        !checked.artifact.healthy || !checked.artifact.discoveryCapable) continue
-    if (!newest || checked.artifact.relayBootEpoch > newest.relayBootEpoch ||
-        (checked.artifact.relayBootEpoch === newest.relayBootEpoch && checked.artifact.issuedAt > newest.issuedAt)) newest = checked.artifact
-  }
-  return newest ? newest.relayBootEpoch : null
+  const newest = reduceRelayHealth(relayHealth, opts).get(relayId)
+  const now = integerOption(opts.now, Date.now())
+  const fresh = newest && (opts.allowExpired || newest.expiresAt >= now)
+  return fresh && newest.healthy && newest.discoveryCapable ? newest.relayBootEpoch : null
 }
 
 function normalizeCatalogueRelays (relays) {
@@ -1174,20 +1204,23 @@ function validateRosterIndependence (relayIds, catalogue) {
   if (new Set(entries.map(entry => entry.failureDomainId)).size !== RELAY_ABSENCE_ROSTER_SIZE) throw new Error('relay failure domains must be independent')
 }
 
-function validateReplacementIndependence (replacementRelayId, currentRelayIds, catalogue) {
+function validateReplacementIndependence (replacementRelayId, survivorRelayIds, catalogue) {
   const replacement = catalogue.relays.find(relay => relay.relayId === replacementRelayId)
   if (!replacement) throw new Error('unknown relay')
-  const current = currentRelayIds.map(relayId => catalogue.relays.find(relay => relay.relayId === relayId))
-  if (current.some(relay => relay.operatorId === replacement.operatorId)) throw new Error('replacement operator matches current roster')
-  if (current.some(relay => relay.failureDomainId === replacement.failureDomainId)) throw new Error('replacement failure domain matches current roster')
+  const survivors = survivorRelayIds.map(relayId => catalogue.relays.find(relay => relay.relayId === relayId))
+  if (survivors.some(relay => relay.operatorId === replacement.operatorId)) throw new Error('replacement operator matches surviving roster')
+  if (survivors.some(relay => relay.failureDomainId === replacement.failureDomainId)) throw new Error('replacement failure domain matches surviving roster')
 }
 
-function deterministicReplacementRelayId (roster, catalogue) {
+function deterministicReplacementRelayId (roster, catalogue, removeRelayId) {
   roster = relayRosterTuple(roster)
+  removeRelayId = keyHex(removeRelayId, 'removeRelayId')
+  if (!roster.relayIds.includes(removeRelayId)) throw new Error('removed relay is not current')
+  const survivors = roster.relayIds.filter(relayId => relayId !== removeRelayId)
   const candidates = catalogue.relays.filter(candidate => {
     if (roster.relayIds.includes(candidate.relayId)) return false
     try {
-      validateReplacementIndependence(candidate.relayId, roster.relayIds, catalogue)
+      validateReplacementIndependence(candidate.relayId, survivors, catalogue)
       return true
     } catch {
       return false
@@ -1198,21 +1231,12 @@ function deterministicReplacementRelayId (roster, catalogue) {
 }
 
 function latestVerifiedHealth (relayHealth, relayId, opts = {}) {
-  if (!Array.isArray(relayHealth)) return null
-  let newest = null
-  for (const statement of relayHealth) {
-    const checked = verifyRelayHealth(statement, {
-      now: opts.now,
-      roster: opts.roster,
-      allowExpired: opts.allowExpired
-    })
-    if (!checked.ok || checked.artifact.relayId !== relayId) continue
-    if (!newest || checked.artifact.relayBootEpoch > newest.relayBootEpoch ||
-        (checked.artifact.relayBootEpoch === newest.relayBootEpoch && checked.artifact.issuedAt > newest.issuedAt)) {
-      newest = checked.artifact
-    }
-  }
-  return newest
+  return reduceRelayHealth(relayHealth, opts).get(relayId) || null
+}
+
+function healthPositionCompare (a, b) {
+  if (a.relayBootEpoch !== b.relayBootEpoch) return a.relayBootEpoch - b.relayBootEpoch
+  return a.issuedAt - b.issuedAt
 }
 
 function selectExpiredRelayHealth (roster, relayHealth, opts = {}) {
@@ -1367,9 +1391,9 @@ function reasonFromError (err) {
     ['unknown relay', 'unknown-relay'],
     ['not approved', 'unknown-relay'],
     ['operators must be independent', 'same-operator'],
-    ['operator matches current roster', 'same-operator'],
+    ['operator matches surviving roster', 'same-operator'],
     ['failure domains must be independent', 'same-failure-domain'],
-    ['failure domain matches current roster', 'same-failure-domain'],
+    ['failure domain matches surviving roster', 'same-failure-domain'],
     ['bad signature', 'bad-signature'],
     ['fingerprint mismatch', 'fingerprint-mismatch'],
     ['relay health required', 'relay-health-required'],

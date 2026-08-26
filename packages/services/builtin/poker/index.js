@@ -114,7 +114,7 @@ export class PokerApp extends ServiceProvider {
         'createAuthorized', 'requestWriter', 'requestWriterClaim', 'getWriterClaims',
         'grantWriter', 'revokeWriter', 'closeAuthorized',
         'announcePresence', 'getPresence',
-        'configureRelayAbsence', 'publishRelayHealth', 'publishCurrentRelayHealth',
+        'configureRelayAbsence', 'getRelayAbsenceHealth', 'publishRelayHealth', 'publishCurrentRelayHealth',
         'getCurrentRelayHealth', 'observeRelayHealth',
         'announceLivenessLease', 'requestAbsenceAttestation',
         'getAbsenceAttestation', 'retainAbsenceCertificate', 'getAbsenceCertificate',
@@ -371,17 +371,21 @@ export class PokerApp extends ServiceProvider {
     return authority.value.configure(stripInjectedClock(args))
   }
 
-  async publishRelayHealth (args) {
+  async getRelayAbsenceHealth (args) {
     const authority = this._relayAbsence()
     if (!authority.ok) return authority
     return authority.value.createHealth(stripInjectedClock(args))
+  }
+
+  async publishRelayHealth (args) {
+    return this.getRelayAbsenceHealth(args)
   }
 
   async publishCurrentRelayHealth (args) {
     return this.publishRelayHealth(args)
   }
 
-  getCurrentRelayHealth (args) {
+  async getCurrentRelayHealth (args) {
     const authority = this._relayAbsence()
     if (!authority.ok) return authority
     return authority.value.getCurrentHealth(stripInjectedClock(args))
@@ -405,7 +409,7 @@ export class PokerApp extends ServiceProvider {
     return authority.value.issueAbsenceAttestation(stripInjectedClock(args))
   }
 
-  getAbsenceAttestation (args) {
+  async getAbsenceAttestation (args) {
     const authority = this._relayAbsence()
     if (!authority.ok) return authority
     return authority.value.getAbsenceAttestation(stripInjectedClock(args))
@@ -417,19 +421,19 @@ export class PokerApp extends ServiceProvider {
     return authority.value.retainAbsenceCertificate(stripInjectedClock(args))
   }
 
-  getAbsenceCertificate (args) {
+  async getAbsenceCertificate (args) {
     const authority = this._relayAbsence()
     if (!authority.ok) return authority
     return authority.value.getAbsenceCertificate(stripInjectedClock(args))
   }
 
-  getRelayRoster (args) {
+  async getRelayRoster (args) {
     const authority = this._relayAbsence()
     if (!authority.ok) return authority
     return authority.value.rosterStatus(stripInjectedClock(args))
   }
 
-  getRelayAbsenceDiagnostics (args) {
+  async getRelayAbsenceDiagnostics (args) {
     const authority = this._relayAbsence()
     if (!authority.ok) return authority
     return authority.value.diagnostics(stripInjectedClock(args))
