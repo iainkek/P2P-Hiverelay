@@ -7,7 +7,6 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { fileURLToPath } from 'node:url'
 import {
-  RELAY_ABSENCE_DEFAULT_GRACE_MS,
   artifactFingerprint,
   computeActiveRelayRosterHash,
   createAbsenceCertificate,
@@ -106,10 +105,14 @@ test('three relay processes: persisted restart rejects stale boot/sequence and s
     cluster.now += 1_000
     await createPokerTable(cluster.processes[1], cluster)
     t.is(cluster.processes[1].bootEpoch, oldBoot + 1, 'relay boot epoch advances across a real process restart')
+    t.ok(
+      (await cluster.processes[1].call('retainAbsenceCertificate', { certificate: preRestartCertificate })).ok,
+      'boot 2 converges the already quorum-signed boot 1 terminal fact from exact history'
+    )
     t.is(
       (await cluster.processes[1].call('retainAbsenceCertificate', { certificate: preRestartCertificate })).reason,
-      'stale-relay-boot-epoch',
-      'boot 2 rejects its own boot 1 absence signature before publishing replacement health'
+      'replay',
+      'historical convergence consumes the terminal fact exactly once'
     )
     t.is((await cluster.processes[1].call('announceLivenessLease', { lease: leases0[1] })).reason, 'expired')
 
@@ -398,13 +401,14 @@ function createLease (cluster, index, leaseSeq, issuedAt, relayBootEpoch, nonce)
     relayRosterSeq: cluster.roster.relayRosterSeq,
     activeRelayRosterHash: cluster.roster.activeRelayRosterHash,
     relayEpoch: cluster.roster.relayEpoch,
+    configFingerprint: artifactFingerprint(cluster.config),
     relayId: cluster.relayIds[index],
     relayBootEpoch,
-    graceMs: RELAY_ABSENCE_DEFAULT_GRACE_MS,
+    graceMs: cluster.config.graceMs,
     issuedAt,
     expiresAt: issuedAt + 10_000,
     nonce
-  }, cluster.player, { now: issuedAt })
+  }, cluster.player, { now: issuedAt, config: cluster.config })
 }
 
 function verifyOpts (cluster, relayHealth) {
@@ -412,6 +416,7 @@ function verifyOpts (cluster, relayHealth) {
     now: cluster.now,
     roster: cluster.roster,
     catalogue: cluster.catalogue,
+    config: cluster.config,
     relayHealth,
     certificateTtlMs: cluster.config.certificateTtlMs
   }

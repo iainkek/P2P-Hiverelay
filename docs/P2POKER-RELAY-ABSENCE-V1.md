@@ -1,4 +1,7 @@
-# P2Poker relay absence protocol v1
+# P2Poker relay absence protocol v2
+
+The legacy `V1` filename is retained only as a stable review/audit path. The
+wire contract in this document is exclusively v2; v1 artifacts are rejected.
 
 This document is the release and downstream-vendoring contract for DRI-395.
 The protocol gives P2Poker a cryptographic liveness fact; it does not give a
@@ -16,7 +19,8 @@ coordinator selection, or settlement.
 - A player signs one short-lived lease per target relay. Every lease binds the
   protocol version, table, hand, membership epoch, player, raw session ID,
   monotonic sequence, current roster tuple, target relay identity and boot
-  epoch, signed grace, issuance/expiry boundary, and nonce.
+  epoch, exact signed-configuration fingerprint, signed grace,
+  issuance/expiry boundary, and nonce.
 - A relay allocates lease state only after the Poker service confirms the
   signing player is in that table's current authoritative writer roster. When
   the RPC transport exposes an authenticated remote key, it must equal the
@@ -74,8 +78,9 @@ baseline backed by either its replacement health or its survivor approval.
 Therefore a newly added relay that stops before its first new-tuple health can
 later be removed after that signed baseline and the configured grace expire.
 Silence alone is never evidence. No original table host or player must be
-online to complete the transition. Old-epoch leases, attestations, and rotation
-material then fail closed.
+online to complete the transition. Old-epoch leases and requests fail closed
+on every live issuance path. An already quorum-signed terminal certificate
+remains replayable only through the explicit historical verifier below.
 
 ## Restart and replay contract
 
@@ -98,11 +103,16 @@ strictly increasing positions, and restart cannot rewind that boundary. A
 clock rollback beyond the protocol skew fails closed rather than equivocating
 or deleting the relay's own health. A corrupt, foreign-identity, invalidly
 signed, or non-generated state file aborts authority startup. Persisted state
-schema v2 is strict: the envelope, each table, each transition lock, and replay-
-guard snapshot have exact fields and explicit versions; malformed, duplicate,
-partial, or unknown data is not partially hydrated. State v1 is deliberately
-not guessed or silently migrated, because inventing missing replay/high-water
-state could weaken safety. An operator with a v1 state file must keep the prior
+schema v3 is strict: the envelope and every table are verified as one atomic
+snapshot before assignment. Current and historical signed catalogues/configs,
+independent roster IDs/hash, leases and sequence high-waters,
+health/equivocation/removal evidence, issued attestations and approvals,
+absence and rotation certificates, replay entries, and transition locks are
+cryptographically verified and cross-linked. Malformed, duplicate, partial,
+unknown, or validly outer-signed but semantically poisoned data is not
+partially hydrated. State v1 and v2 are deliberately not guessed or silently
+migrated, because inventing missing replay, policy-history, or high-water state
+could weaken safety. An operator with an older state file must keep the prior
 binary until a separately reviewed lossless migration is available.
 
 All authority operations, including reads, are globally serialized from state
@@ -122,6 +132,8 @@ large Maps are allocated or state is rewritten:
 | artifact bytes | `32768` | Caps any canonical signed object before hashing or verification. |
 | artifact depth | `12` | Prevents adversarial recursive canonicalization. |
 | retained entries per artifact map | `8` | Bounds each of the five certificate/approval/rotation retention maps. |
+| signed configs per table | `8` | Fingerprint-keyed immutable policy history; a ninth distinct config fails closed. |
+| signed catalogues per table | `8` | Fingerprint-keyed immutable catalogue history; a ninth distinct catalogue fails closed. |
 | consumed absence contexts | `256` | Retains terminal replay facts for the table lifetime; capacity fails closed and wire expiry never silently re-authorizes one. |
 | lease streams per table | `128` | Bounds both active leases and non-evicting sequence high-water entries. |
 | persisted bytes per table | `2097152` | Caps each complete serialized table before hydration or save. |
@@ -134,32 +146,44 @@ therefore leaves more than 3.4x structural headroom. Even the conservative
 configured maximum for retained artifacts is
 `6 × 8 × 32768 = 1572864` bytes: four maps retain one artifact per slot, while
 each transition-lock slot is conservatively charged for both its request and
-approval. A maximum-field fixed-schema lease is 962 bytes; all 128 lease and
-sequence-high-water pairs add less than 182 KiB, leaving over 330 KiB for the
-strictly shaped roster, health, removal-evidence, catalogue, and replay
-metadata. The independent 2 MiB check remains authoritative for aggregate
-state, and the 16 MiB relay-wide check prevents many tables from multiplying
-rewrite cost without bound.
+approval. A maximum-field v2 fixed-schema lease is 1,062 bytes; all 128 lease
+and sequence-high-water pairs add less than 200 KiB. Signed policy histories
+use much smaller exact config/catalogue schemas, while the independent 2 MiB
+check remains authoritative for every aggregate combination. The 16 MiB
+relay-wide check prevents many tables from multiplying rewrite cost without
+bound.
 
 Certificate consumers must persist `RelayAbsenceReplayGuard.snapshot()` with
 their own deterministic table state and call `verifyAbsenceCertificate` with
 `consume: true` at the terminal transition. A pure signature inspection may
-omit consumption, but it must still supply the signed catalogue, authoritative
-current roster tuple, and fresh signed relay-health statements. Stale boot
-epochs fail closed.
+omit consumption, but it must still supply the exact signed config named by
+`request.configFingerprint`, that config's exact signed catalogue, the
+authoritative current roster tuple, and fresh signed relay-health statements.
+The verifier derives grace, maximum lease TTL, and certificate TTL from that
+verified config; caller defaults cannot weaken policy. Stale boot epochs fail
+closed.
 
 For deterministic replay of an already accepted signed fact, consumers pass
-`allowExpired: true` together with the archived roster, catalogue, and config.
+`allowExpired: true` together with the archived roster and the exact archived
+catalogue/config selected by the artifact's configuration fingerprint.
 That mode verifies the historical signatures and exact context without
 consulting mutable latest-boot health. Live admission omits `allowExpired` and
 continues to require fresh healthy discovery-capable signer boots. Replay-guard
 entries are not expired by the certificate TTL; reaching the bounded capacity
 fails closed until the owning deterministic table history is retired.
 
+Relay authorities persist immutable signed config and catalogue histories,
+keyed by cryptographic fingerprint, with a hard bound of eight each. A config
+refresh changes only the newest live issuance policy; it does not reinterpret
+or erase a delayed certificate or rotation. Across restart, delayed terminal
+facts select their artifact-bound historical policy. At history, certificate,
+rotation, transition-lock, or replay capacity, the authority fails closed and
+does not evict a fact required for deterministic replay or idempotency.
+
 ## Exact wire kinds
 
-All objects use domain `hiverelay.p2poker.relay-absence.v1`, integer version
-`1`, strict field allowlists, lowercase fixed-size hex identifiers/signatures,
+All objects use domain `hiverelay.p2poker.relay-absence.v2`, integer version
+`2`, strict field allowlists, lowercase fixed-size hex identifiers/signatures,
 and stable recursive key ordering for Ed25519 payloads.
 
 | Kind | Signer / purpose |
@@ -178,7 +202,9 @@ and stable recursive key ordering for Ed25519 payloads.
 | `relay-rotation-certificate` | Exactly both survivor approvals plus removal evidence and replacement health. |
 
 Unknown fields are rejected rather than ignored. This prevents a newer or
-ambiguous schema from being partially accepted as v1.
+ambiguous schema from being partially accepted as v2. Leases and absence
+requests require `configFingerprint`; there is no compatibility fallback for a
+v1 object that omits it.
 
 ## Runtime and service surface
 
@@ -241,6 +267,12 @@ hex string. Hyperswarm connection metadata remains confined to protocol APIs
 whose signatures require it. The Bare Poker entry supplies the UTF-8 encoder
 needed by its optional Noble VRF exports through `b4a`, without changing the
 Node entry or moving signing/card authority into a renderer.
+
+Any Bare startup exception, including one after services have started, runs
+the same complete rollback: providers and Poker timers/authority/context refs,
+protocols, discovery joins/timers, relay/seeder, swarm/firewall, app
+registry/store, and lifecycle refs are stopped and cleared. The same instance
+can then start again without inheriting a half-started service surface.
 
 ## Downstream vendoring procedure
 

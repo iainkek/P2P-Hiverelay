@@ -103,12 +103,13 @@ test('bare: connection path gives ServiceProtocol only the normalized remote hex
 test('bare: relay absence client verifier and restart-safe authority share the Node wire schema', async (t) => {
   const {
     RELAY_ABSENCE_VERSION_MANIFEST,
+    artifactFingerprint,
     createLivenessLease,
     createSignedAbsenceConfig,
     createSignedRelayCatalogue,
     verifyLivenessLease
   } = await import('p2p-hiverelay-client/relay-absence.js')
-  t.is(RELAY_ABSENCE_VERSION_MANIFEST.artifactVersion, '1.2.1', 'Bare public client sees the hardened persistence manifest')
+  t.is(RELAY_ABSENCE_VERSION_MANIFEST.artifactVersion, '2.0.0', 'Bare public client sees the exact-policy protocol manifest')
   const {
     RelayAbsenceAuthority,
     createMemoryRelayAbsencePersistence
@@ -154,13 +155,14 @@ test('bare: relay absence client verifier and restart-safe authority share the N
     relayRosterSeq: config.relayRosterSeq,
     activeRelayRosterHash: config.activeRelayRosterHash,
     relayEpoch: config.relayEpoch,
+    configFingerprint: artifactFingerprint(config),
     relayId: bareKeyHex(relays[0]),
     relayBootEpoch: authority.bootEpoch,
     graceMs: config.graceMs,
     issuedAt: now,
     expiresAt: now + 10_000,
     nonce: '84'.repeat(32)
-  }, player, { now })
+  }, player, { now, config })
   t.ok(verifyLivenessLease(lease, { now }).ok, 'client verifier accepts the exact signed lease under Bare')
   t.ok((await authority.acceptLease({ lease })).ok, 'relay authority persists the same lease under Bare')
   await authority.stop()
@@ -264,6 +266,77 @@ test('bare: selected-service startup errors fail closed and clean partial lifecy
   }
 })
 
+test('bare: a post-service startup failure fully rolls back and the same relay restarts', async (t) => {
+  const fs = await import('bare-fs/promises')
+  const os = await import('bare-os')
+  const path = await import('bare-path')
+  const { BareRelay } = await import('p2p-hiverelay/core/relay-node/bare-relay.js')
+  const root = path.join(os.cwd(), `.relay-absence-bare-late-failure-${Date.now()}-${Math.floor(Math.random() * 1e9)}`)
+  const relay = new BareRelay({
+    storage: path.join(root, 'relay'),
+    services: ['poker'],
+    enableHttp: false,
+    enableRelay: true,
+    enableSeeding: false,
+    catalogSync: false,
+    privacy: { rotateDiscoveryTopic: 'additive' },
+    federation: { enabled: false }
+  })
+  const originalJoin = relay._joinEpochDiscoveryTopics
+  let captured = null
+  try {
+    relay._joinEpochDiscoveryTopics = function () {
+      const entry = this.serviceRegistry.services.get('poker')
+      captured = {
+        registry: this.serviceRegistry,
+        poker: entry.provider,
+        authority: entry.provider.absenceAuthority,
+        swarm: this.swarm
+      }
+      throw new Error('injected post-service discovery failure')
+    }
+    await t.exception(relay.start(), /injected post-service discovery failure/, 'late startup failure rejects start')
+    t.ok(captured?.authority?.started === false, 'Poker absence authority is stopped')
+    t.is(captured.authority._context, null, 'absence authority releases its runtime context')
+    t.is(captured.poker._reaper, null, 'Poker reaper is cleared')
+    t.is(captured.poker.absenceAuthority, null, 'Poker releases its authority reference')
+    t.is(captured.poker.node, null, 'Poker releases its node reference')
+    t.is(captured.registry.services.size, 0, 'registry clears every provider')
+    t.is(relay.serviceRegistry, null, 'relay releases the registry')
+    t.is(relay._serviceProtocol, null, 'relay releases service dispatch')
+    t.is(relay._seedProtocol, null, 'seed protocol timer and channels are destroyed')
+    t.is(relay._circuitRelay, null, 'circuit protocol is destroyed')
+    t.is(relay._proofOfRelay, null, 'proof protocol is destroyed')
+    t.is(relay._discovery, null, 'static discovery is destroyed')
+    t.is(relay._epochDiscoveryTopics.size, 0, 'epoch discovery is empty')
+    t.is(relay._epochDiscoveryTimer, null, 'epoch discovery timer is cleared')
+    t.is(relay.relay, null, 'relay server is stopped and released')
+    t.is(relay.seeder, null, 'seeder is stopped and released')
+    t.is(relay.swarm, null, 'swarm is destroyed and released')
+    t.ok(captured.swarm.destroyed, 'the allocated swarm is actually destroyed')
+    t.is(relay.swarmFirewall, null, 'firewall is destroyed and released')
+    t.is(relay.appRegistry, null, 'app registry is saved and released')
+    t.is(relay.appLifecycle, null, 'app lifecycle releases the failed node')
+    t.is(relay.store, null, 'corestore is closed and released')
+    t.is(relay.running, false, 'failed relay is not running')
+    t.is(relay.startedAt, null, 'failed relay has no start timestamp')
+
+    relay._joinEpochDiscoveryTopics = originalJoin
+    await relay.start()
+    t.ok(relay.running, 'the same instance successfully restarts after rollback')
+    t.ok(relay.serviceRegistry.services.get('poker'), 'Poker is freshly registered after restart')
+    await relay.stop()
+    t.is(relay.running, false, 'successful restart also stops cleanly')
+  } finally {
+    relay._joinEpochDiscoveryTopics = originalJoin
+    await relay.stop().catch(() => {})
+    t.ok(
+      await removeBareTestRoot(fs, path, root, '.relay-absence-bare-late-failure-'),
+      'verified late-failure store is removed without residue'
+    )
+  }
+})
+
 test('bare: selected Poker runs through production registry/RPC and default persistence across restart', async (t) => {
   const fs = await import('bare-fs/promises')
   const os = await import('bare-os')
@@ -353,13 +426,14 @@ test('bare: selected Poker runs through production registry/RPC and default pers
       membershipEpoch: 1,
       sessionId,
       leaseSeq: 0,
+      configFingerprint: artifactFingerprint(config),
       relayId: bareKeyHex(relayKeyPair),
       relayBootEpoch: firstBoot,
       graceMs: config.graceMs,
       issuedAt: now,
       expiresAt: now + 10_000,
       nonce: 'a8'.repeat(32)
-    }, player, { now })
+    }, player, { now, config })
     t.is(
       (await rpc('announceLivenessLease', { lease: lease0 }, bareKeyHex(standby))).reason,
       'lease-caller-mismatch',
@@ -392,13 +466,14 @@ test('bare: selected Poker runs through production registry/RPC and default pers
       membershipEpoch: 1,
       sessionId: 'ab'.repeat(32),
       leaseSeq: 0,
+      configFingerprint: artifactFingerprint(config),
       relayId: bareKeyHex(relayKeyPair),
       relayBootEpoch: 1,
       graceMs: config.graceMs,
       issuedAt: historicalIssuedAt,
       expiresAt: historicalExpiresAt,
       nonce
-    }, player, { now: historicalIssuedAt })
+    }, player, { now: historicalIssuedAt, config })
     const leaseA = historicalLease(peerA, 'ac'.repeat(32))
     const leaseB = historicalLease(peerB, 'ad'.repeat(32))
     const boundary = historicalExpiresAt + config.graceMs
@@ -424,6 +499,7 @@ test('bare: selected Poker runs through production registry/RPC and default pers
       now,
       roster,
       catalogue,
+      config,
       relayHealth: [healthA, healthB],
       certificateTtlMs: config.certificateTtlMs
     })
@@ -456,19 +532,20 @@ test('bare: selected Poker runs through production registry/RPC and default pers
       membershipEpoch: 1,
       sessionId,
       leaseSeq: 0,
+      configFingerprint: artifactFingerprint(config),
       relayId: bareKeyHex(relay.keyPair),
       relayBootEpoch: secondBoot,
       graceMs: config.graceMs,
       issuedAt: now2,
       expiresAt: now2 + 10_000,
       nonce: 'af'.repeat(32)
-    }, player, { now: now2 })
+    }, player, { now: now2, config })
     t.is(
       (await barePokerRpc(relay, playerId, rpcId++, 'announceLivenessLease', { lease: sameSequence })).reason,
       'stale-lease-sequence',
       'lease high-water survives production restart'
     )
-    const nextSequence = createLivenessLease({ ...sameSequence, leaseSeq: 1, nonce: 'b0'.repeat(32), signature: undefined }, player, { now: now2 })
+    const nextSequence = createLivenessLease({ ...sameSequence, leaseSeq: 1, nonce: 'b0'.repeat(32), signature: undefined }, player, { now: now2, config })
     t.ok((await barePokerRpc(relay, playerId, rpcId++, 'announceLivenessLease', { lease: nextSequence })).ok, 'higher sequence resumes on the new boot')
     t.is(artifactFingerprint(certificate), certificateFingerprint, 'wire artifact remains stable across the lifecycle')
   } finally {

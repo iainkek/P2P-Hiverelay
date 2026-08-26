@@ -3,7 +3,6 @@ import b4a from 'b4a'
 import sodium from 'sodium-universal'
 import { readFileSync } from 'node:fs'
 import {
-  RELAY_ABSENCE_DEFAULT_GRACE_MS,
   RELAY_ABSENCE_MAX_ARTIFACT_BYTES,
   RELAY_ABSENCE_MAX_ARTIFACT_DEPTH,
   RELAY_ABSENCE_MAX_CATALOGUE_RELAYS,
@@ -12,6 +11,7 @@ import {
   RelayAbsenceReplayGuard,
   assertRelayAbsenceArtifactBounds,
   artifactFingerprint,
+  createAbsenceAttestation,
   createAbsenceCertificate,
   createAbsenceRequest,
   createLivenessLease,
@@ -30,6 +30,7 @@ import {
 } from 'p2p-hiverelay-client/relay-absence.js'
 import {
   RELAY_ABSENCE_MAX_LEASE_STREAMS,
+  RELAY_ABSENCE_MAX_POLICY_HISTORY,
   RELAY_ABSENCE_MAX_RETAINED,
   RELAY_ABSENCE_MAX_STATE_BYTES,
   RELAY_ABSENCE_MAX_TABLE_STATE_BYTES,
@@ -116,10 +117,114 @@ test('relay absence: every 2-of-3 combination verifies and terminal replay fails
   t.ok(verifyAbsenceCertificate(certificate, historicalOpts).ok, 'archived signed history survives catalogue expiry and later relay boots')
   t.is(verifyAbsenceCertificate(certificate, historicalOpts).reason, 'replay', 'expired terminal history remains consumed and cannot replay')
   t.is(RELAY_ABSENCE_VERSION_MANIFEST.reviewedBaseCommit.slice(0, 7), '53a4ceb')
-  t.is(RELAY_ABSENCE_VERSION_MANIFEST.artifactVersion, '1.2.1', 'public manifest identifies the hardened persistence revision')
+  t.is(RELAY_ABSENCE_VERSION_MANIFEST.artifactVersion, '2.0.0', 'public manifest identifies the exact-policy protocol revision')
   t.is(new PokerApp().manifest().version, RELAY_ABSENCE_VERSION_MANIFEST.pokerServiceManifestVersion, 'public manifest matches the Poker service revision')
   t.ok(RELAY_ABSENCE_VERSION_MANIFEST.wireKinds.includes('relay-activation-proof'))
   t.ok(RELAY_ABSENCE_VERSION_MANIFEST.wireKinds.includes('relay-removal-evidence'))
+  await stopAll(f)
+})
+
+test('absence certificates bind the exact signed config grace and certificate TTL', async t => {
+  const f = await fixture()
+  const shortGraceLeases = [0, 1].map(index => createLeaseFor(f, index, {
+    graceMs: 1,
+    leaseSeq: 40,
+    nonce: `${40 + index}`.repeat(32)
+  }))
+  const shortGraceBoundary = shortGraceLeases[0].expiresAt + 1
+  const shortGraceRequest = createAbsenceRequest(shortGraceLeases[0], {
+    now: shortGraceBoundary,
+    roster: f.roster,
+    certificateTtlMs: f.config.certificateTtlMs,
+    nonce: '42'.repeat(32)
+  })
+  const shortGraceAttestations = shortGraceLeases.map((lease, index) => createAbsenceAttestation(
+    shortGraceRequest,
+    lease,
+    f.relays[index],
+    { relayBootEpoch: f.authorities[index].bootEpoch, issuedAt: shortGraceBoundary, expiresAt: shortGraceRequest.expiresAt },
+    { now: shortGraceBoundary, roster: f.roster, certificateTtlMs: f.config.certificateTtlMs, allowExpired: true }
+  ))
+  const shortGraceCertificate = uncheckedAbsenceCertificate(shortGraceRequest, shortGraceAttestations)
+  t.is(
+    verifyAbsenceCertificate(shortGraceCertificate, {
+      now: shortGraceBoundary,
+      allowExpired: true,
+      roster: f.roster,
+      catalogue: f.catalogue,
+      config: f.config
+    }).reason,
+    'grace-mismatch',
+    'a fully signed 1ms request cannot verify against the exact 60s policy'
+  )
+
+  const oneMsTtlConfig = createSignedAbsenceConfig({
+    configSeq: 1,
+    relayIds: f.roster.relayIds,
+    certificateTtlMs: 1,
+    issuedAt: f.clock.now,
+    expiresAt: f.config.expiresAt,
+    nonce: '43'.repeat(32)
+  }, f.table, f.catalogue, { now: f.clock.now })
+  const longTtlLeases = [0, 1].map(index => createLivenessLease({
+    ...f.roster,
+    handId: 41,
+    membershipEpoch: 3,
+    sessionId: '44'.repeat(32),
+    leaseSeq: 41,
+    configFingerprint: artifactFingerprint(oneMsTtlConfig),
+    relayId: f.relayIds[index],
+    relayBootEpoch: f.authorities[index].bootEpoch,
+    graceMs: oneMsTtlConfig.graceMs,
+    issuedAt: f.clock.now,
+    expiresAt: f.clock.now + 10_000,
+    nonce: `${45 + index}`.repeat(32)
+  }, f.player, { now: f.clock.now, config: oneMsTtlConfig }))
+  const ttlBoundary = longTtlLeases[0].expiresAt + oneMsTtlConfig.graceMs
+  const longTtlRequest = createAbsenceRequest(longTtlLeases[0], {
+    now: ttlBoundary,
+    roster: f.roster,
+    certificateTtlMs: 60_000,
+    expiresAt: ttlBoundary + 60_000,
+    nonce: '47'.repeat(32)
+  })
+  const longTtlAttestations = longTtlLeases.map((lease, index) => createAbsenceAttestation(
+    longTtlRequest,
+    lease,
+    f.relays[index],
+    { relayBootEpoch: f.authorities[index].bootEpoch, issuedAt: ttlBoundary, expiresAt: longTtlRequest.expiresAt },
+    { now: ttlBoundary, roster: f.roster, certificateTtlMs: 60_000, allowExpired: true }
+  ))
+  const longTtlCertificate = uncheckedAbsenceCertificate(longTtlRequest, longTtlAttestations)
+  t.is(
+    verifyAbsenceCertificate(longTtlCertificate, {
+      now: ttlBoundary,
+      allowExpired: true,
+      roster: f.roster,
+      catalogue: f.catalogue,
+      config: oneMsTtlConfig
+    }).reason,
+    'request-validity-too-long',
+    'a fully signed 60s certificate window cannot verify against the exact 1ms policy'
+  )
+  t.is(
+    verifyAbsenceCertificate(longTtlCertificate, {
+      now: ttlBoundary,
+      allowExpired: true,
+      roster: f.roster,
+      catalogue: f.catalogue,
+      config: createSignedAbsenceConfig({
+        configSeq: 2,
+        relayIds: f.roster.relayIds,
+        certificateTtlMs: 60_000,
+        issuedAt: f.clock.now,
+        expiresAt: f.config.expiresAt,
+        nonce: '48'.repeat(32)
+      }, f.table, f.catalogue, { now: f.clock.now })
+    }).reason,
+    'fingerprint-mismatch',
+    'a newer or different valid config cannot be substituted for the artifact-bound config'
+  )
   await stopAll(f)
 })
 
@@ -173,7 +278,115 @@ test('relay absence replay hydration is strict, versioned, duplicate-safe, and f
     persistence: createMemoryRelayAbsencePersistence(legacy),
     now: () => f.clock.now
   })
-  await t.exception(legacyAuthority.start(), /unsupported relay absence state version/, 'state v1 is rejected instead of guessing a replay migration')
+  await t.exception(legacyAuthority.start(), /unsupported relay absence state version/, 'the previous state schema is rejected instead of guessing a replay migration')
+})
+
+test('outer-signed poisoned table state is semantically rejected as one atomic snapshot', async t => {
+  const f = await fixture({ authorityCount: 4 })
+  const absence = await certifiedContext(f)
+  const absenceCertificate = createAbsenceCertificate(absence.request, absence.attestations.slice(0, 2), verifyOpts(f, absence.health))
+  t.ok((await f.authorities[0].retainAbsenceCertificate({ certificate: absenceCertificate })).ok)
+  const absenceBase = f.persistences[0].snapshot()
+  f.clock.now++
+  const newerLease = createLeaseFor(f, 0, {
+    leaseSeq: 1,
+    issuedAt: f.clock.now,
+    expiresAt: f.clock.now + 10_000,
+    nonce: 'f0'.repeat(32)
+  })
+  t.ok((await f.authorities[0].acceptLease({ lease: newerLease })).ok)
+  const prepared = await prepareRotation(f, 'f1'.repeat(32))
+  const approvals = []
+  for (const authority of f.authorities) {
+    if (!f.roster.relayIds.includes(authority.relayId) || authority.relayId === prepared.request.removeRelayId) continue
+    const approved = await authority.approveRotation({ request: prepared.request })
+    if (authority === f.authorities[0] || approvals.length < 2) approvals.push(approved.approval)
+  }
+  const rotationCertificate = createRotationCertificate(
+    prepared.request,
+    prepared.removedHealth,
+    prepared.replacementHealth,
+    approvals.slice(0, 2),
+    { now: f.clock.now, roster: f.roster, catalogue: f.catalogue, config: f.config, relayHealth: prepared.health }
+  )
+  t.ok((await f.authorities[0].applyRotation({ certificate: rotationCertificate })).ok)
+  await f.authorities[0].stop()
+  const base = f.persistences[0].snapshot()
+
+  const control = new RelayAbsenceAuthority({
+    keyPair: f.relays[0],
+    persistence: createMemoryRelayAbsencePersistence(base),
+    now: () => f.clock.now
+  })
+  await control.start()
+  t.ok(control.started, 'the rich unmodified snapshot hydrates')
+  await control.stop()
+
+  const orphanCatalogue = createSignedRelayCatalogue({
+    catalogueSeq: 99,
+    relays: f.catalogue.relays,
+    issuedAt: f.clock.now,
+    expiresAt: f.config.expiresAt,
+    nonce: '0e'.repeat(32)
+  }, f.table, { now: f.clock.now })
+  const poisoners = [
+    ['config history fingerprint', snapshot => { snapshot.tables[0].configHistory[0][0] = '01'.repeat(32) }],
+    ['catalogue history fingerprint', snapshot => { snapshot.tables[0].catalogueHistory[0][0] = '02'.repeat(32) }],
+    ['unreferenced catalogue history', snapshot => { snapshot.tables[0].catalogueHistory.push([artifactFingerprint(orphanCatalogue), orphanCatalogue]) }],
+    ['current config outside history', snapshot => { snapshot.tables[0].config.nonce = '03'.repeat(32) }],
+    ['current catalogue outside history', snapshot => { snapshot.tables[0].catalogue.nonce = '04'.repeat(32) }],
+    ['roster hash', snapshot => { snapshot.tables[0].roster.activeRelayRosterHash = '05'.repeat(32) }],
+    ['current roster rollback', snapshot => { snapshot.tables[0].roster = f.roster }],
+    ['lease stream key', snapshot => { snapshot.tables[0].leases[0][0] = snapshot.tables[0].leases[0][0].replace(/.$/, 'f') }],
+    ['lease high-water relation', snapshot => { snapshot.tables[0].leaseHighWater[0][1] = 0 }],
+    ['orphan lease high-water', snapshot => { snapshot.tables[0].leaseHighWater.push([`${f.config.tableKey}:99:${keyHex(f.player)}:${'0c'.repeat(32)}`, 0]) }],
+    ['issued rotation key', snapshot => { snapshot.tables[0].issuedRotation[0][0] = '07'.repeat(32) }],
+    ['absence certificate key', snapshot => { snapshot.tables[0].certificates[0][0] = '08'.repeat(32) }],
+    ['rotation certificate key', snapshot => { snapshot.tables[0].rotations[0][0] = '09'.repeat(32) }],
+    ['transition terminal reference', snapshot => { snapshot.tables[0].transitionLocks[0][1].certificateFingerprint = '0a'.repeat(32) }],
+    ['certificate replay relation', snapshot => { snapshot.tables[0].replayGuard.used = [] }],
+    ['orphan replay terminal', snapshot => { snapshot.tables[0].replayGuard.used.push(['0d'.repeat(32), f.clock.now]) }]
+  ]
+  for (const [name, poison] of poisoners) {
+    const snapshot = clone(base)
+    poison(snapshot)
+    resignState(snapshot, f.relays[0])
+    const authority = new RelayAbsenceAuthority({
+      keyPair: f.relays[0],
+      persistence: createMemoryRelayAbsencePersistence(snapshot),
+      now: () => f.clock.now
+    })
+    await t.exception(authority.start(), /persisted|bad/, `${name} poison is rejected despite a valid outer signature`)
+    t.is(authority.tables.size, 0, `${name} cannot partially assign a table`)
+  }
+  for (const [name, poison] of [
+    ['issued absence key', snapshot => { snapshot.tables[0].issuedAbsence[0][0] = '06'.repeat(32) }],
+    ['relay health key', snapshot => { snapshot.tables[0].relayHealth[0][0] = '0b'.repeat(32) }]
+  ]) {
+    const snapshot = clone(absenceBase)
+    poison(snapshot)
+    resignState(snapshot, f.relays[0])
+    const authority = new RelayAbsenceAuthority({
+      keyPair: f.relays[0],
+      persistence: createMemoryRelayAbsencePersistence(snapshot),
+      now: () => f.clock.now
+    })
+    await t.exception(authority.start(), /persisted|bad/, `${name} poison is rejected despite a valid outer signature`)
+    t.is(authority.tables.size, 0, `${name} cannot partially assign a table`)
+  }
+  const scalarPoison = clone(base)
+  scalarPoison.generation = -1
+  resignState(scalarPoison, f.relays[0])
+  const scalarAuthority = new RelayAbsenceAuthority({
+    keyPair: f.relays[0],
+    persistence: createMemoryRelayAbsencePersistence(scalarPoison),
+    now: () => f.clock.now
+  })
+  await t.exception(scalarAuthority.start(), /persisted generation/, 'signed scalar poison rejects the whole snapshot')
+  t.is(scalarAuthority.bootEpoch, 0, 'scalar poison cannot partially assign the boot epoch')
+  t.is(scalarAuthority.generation, 0, 'scalar poison cannot partially assign the generation')
+  t.is(scalarAuthority.tables.size, 0, 'scalar poison cannot partially assign tables')
+  await stopAll(f)
 })
 
 test('relay absence: one signer, duplicates, mixed contexts, substitutions, expiry, and early issuance are rejected', async t => {
@@ -423,6 +636,75 @@ test('relay rotation: surviving 2-of-3 atomically activates an approved independ
     t.ok(status.ok, 'rotated roster has healthy quorum')
     t.alike(status.roster, verified.roster, 'all processes converge')
   }
+  await stopAll(f)
+})
+
+test('policy history survives config refresh and restart for delayed certificate and rotation convergence', async t => {
+  const f = await fixture({ authorityCount: 4 })
+  const absence = await certifiedContext(f)
+  const absenceCertificate = createAbsenceCertificate(
+    absence.request,
+    absence.attestations.slice(0, 2),
+    verifyOpts(f, absence.health)
+  )
+  const prepared = await prepareRotation(f, 'd1'.repeat(32))
+  const approvals = []
+  for (const authority of f.authorities) {
+    if (!f.roster.relayIds.includes(authority.relayId) || authority.relayId === prepared.request.removeRelayId) continue
+    const approved = await authority.approveRotation({ request: prepared.request })
+    t.ok(approved.ok, 'survivor signs the old-config rotation')
+    approvals.push(approved.approval)
+  }
+  const rotationCertificate = createRotationCertificate(
+    prepared.request,
+    prepared.removedHealth,
+    prepared.replacementHealth,
+    approvals,
+    {
+      now: f.clock.now,
+      roster: f.roster,
+      catalogue: f.catalogue,
+      config: f.config,
+      relayHealth: prepared.health
+    }
+  )
+  const nextConfig = createSignedAbsenceConfig({
+    configSeq: f.config.configSeq + 1,
+    relayIds: f.roster.relayIds,
+    issuedAt: f.clock.now,
+    expiresAt: f.config.expiresAt,
+    nonce: 'd2'.repeat(32)
+  }, f.table, f.catalogue, { now: f.clock.now })
+  const laggingIndex = f.authorities.findIndex(authority => authority.relayId !== prepared.request.removeRelayId)
+  const lagging = f.authorities[laggingIndex]
+  t.ok((await lagging.configure({ config: nextConfig, catalogue: f.catalogue })).ok, 'newest config becomes live without replacing history')
+  await lagging.stop()
+  f.clock.now = Math.max(absence.request.expiresAt, prepared.request.expiresAt) + 1
+  const restarted = new RelayAbsenceAuthority({
+    keyPair: f.relays[laggingIndex],
+    persistence: f.persistences[laggingIndex],
+    now: () => f.clock.now,
+    healthProbe: healthyProbe,
+    tableMember: tableMemberFor(f)
+  })
+  await restarted.start()
+  f.authorities[laggingIndex] = restarted
+  const persistedRecord = restarted.tables.get(f.config.tableKey)
+  t.is(artifactFingerprint(persistedRecord.config), artifactFingerprint(nextConfig), 'restart keeps the newest config live')
+  t.is(persistedRecord.configHistory.size, 2, 'restart preserves both exact signed configs')
+  t.is(persistedRecord.catalogueHistory.size, 1, 'shared catalogue is fingerprint-deduplicated')
+  t.ok(
+    (await restarted.retainAbsenceCertificate({ certificate: absenceCertificate })).ok,
+    'expired delayed absence certificate resolves its old config after refresh and restart'
+  )
+  const delayedApply = await restarted.applyRotation({ certificate: rotationCertificate })
+  t.ok(delayedApply.ok, 'expired delayed rotation resolves its old config after refresh and restart')
+
+  const peerIndex = f.authorities.findIndex((authority, index) => index !== laggingIndex &&
+    authority.relayId !== prepared.request.removeRelayId)
+  const peerApply = await f.authorities[peerIndex].applyRotation({ certificate: rotationCertificate })
+  t.ok(peerApply.ok, 'a peer applies the same terminal rotation')
+  t.alike(delayedApply.roster, peerApply.roster, 'refreshed/restarted and unrefreshed peers converge exactly')
   await stopAll(f)
 })
 
@@ -1161,6 +1443,59 @@ test('lease streams and high-waters are bounded without evicting active contexts
   await stopAll(f)
 })
 
+test('signed policy history is bounded, durable, and fails closed without eviction', async t => {
+  const f = await fixture({ authorityCount: 1 })
+  let newest = f.config
+  for (let seq = 1; seq < RELAY_ABSENCE_MAX_POLICY_HISTORY; seq++) {
+    newest = createSignedAbsenceConfig({
+      configSeq: seq,
+      relayIds: f.roster.relayIds,
+      issuedAt: f.clock.now,
+      expiresAt: f.config.expiresAt,
+      nonce: seq.toString(16).padStart(2, '0').repeat(32)
+    }, f.table, f.catalogue, { now: f.clock.now })
+    t.ok((await f.authorities[0].configure({ config: newest, catalogue: f.catalogue })).ok, `config ${seq} is archived`)
+  }
+  const record = f.authorities[0].tables.get(f.config.tableKey)
+  t.is(record.configHistory.size, RELAY_ABSENCE_MAX_POLICY_HISTORY, 'exact history cap is retained')
+  const overflow = createSignedAbsenceConfig({
+    configSeq: RELAY_ABSENCE_MAX_POLICY_HISTORY,
+    relayIds: f.roster.relayIds,
+    issuedAt: f.clock.now,
+    expiresAt: f.config.expiresAt,
+    nonce: 'fe'.repeat(32)
+  }, f.table, f.catalogue, { now: f.clock.now })
+  t.is(
+    (await f.authorities[0].configure({ config: overflow, catalogue: f.catalogue })).reason,
+    'policy-history-capacity',
+    'a ninth policy fails closed'
+  )
+  t.is(artifactFingerprint(record.config), artifactFingerprint(newest), 'capacity never replaces the newest live config')
+  t.ok(record.configHistory.has(artifactFingerprint(f.config)), 'capacity never evicts the oldest replay policy')
+  await f.authorities[0].stop()
+  const rollbackSnapshot = f.persistences[0].snapshot()
+  const oldestConfig = rollbackSnapshot.tables[0].configHistory
+    .map(([, config]) => config)
+    .sort((a, b) => a.configSeq - b.configSeq)[0]
+  rollbackSnapshot.tables[0].config = oldestConfig
+  resignState(rollbackSnapshot, f.relays[0])
+  const rolledBack = new RelayAbsenceAuthority({
+    keyPair: f.relays[0],
+    persistence: createMemoryRelayAbsencePersistence(rollbackSnapshot),
+    now: () => f.clock.now
+  })
+  await t.exception(rolledBack.start(), /current config is not newest/, 'outer signing cannot roll current policy back within valid history')
+  const restarted = new RelayAbsenceAuthority({
+    keyPair: f.relays[0],
+    persistence: f.persistences[0],
+    now: () => f.clock.now
+  })
+  await restarted.start()
+  f.authorities[0] = restarted
+  t.is(restarted.tables.get(f.config.tableKey).configHistory.size, RELAY_ABSENCE_MAX_POLICY_HISTORY, 'restart preserves the exact bound')
+  await stopAll(f)
+})
+
 test('unknown table members and mismatched transport identities cannot consume lease capacity', async t => {
   const f = await fixture({ authorityCount: 1, maxLeaseStreams: 1 })
   const authority = f.authorities[0]
@@ -1303,6 +1638,7 @@ test('relay absence resource bounds accept 3-plus-standby operation and reject e
     relayRosterSeq: max,
     activeRelayRosterHash: maxSession,
     relayEpoch: max,
+    configFingerprint: maxSession,
     relayId: keyHex(relays[0]),
     relayBootEpoch: max,
     graceMs: max,
@@ -1313,7 +1649,7 @@ test('relay absence resource bounds accept 3-plus-standby operation and reject e
   const maxStreamKey = [maxLease.tableKey, maxLease.membershipEpoch, maxLease.playerId, maxLease.sessionId].join(':')
   const maxStreamBytes = b4a.byteLength(JSON.stringify([maxStreamKey, maxLease])) +
     b4a.byteLength(JSON.stringify([maxStreamKey, maxLease.leaseSeq])) + 2
-  t.ok(b4a.byteLength(JSON.stringify(maxLease)) <= 1024, 'a max-shaped fixed-schema lease remains below one KiB')
+  t.ok(b4a.byteLength(JSON.stringify(maxLease)) <= 1280, 'a max-shaped fixed-schema lease remains below 1.25 KiB')
   t.ok(
     retainedArtifactBudget + (RELAY_ABSENCE_MAX_LEASE_STREAMS * maxStreamBytes) < RELAY_ABSENCE_MAX_TABLE_STATE_BYTES,
     'the complete configured lease/high-water capacity fits alongside worst-case retained artifacts'
@@ -1321,10 +1657,22 @@ test('relay absence resource bounds accept 3-plus-standby operation and reject e
   t.ok(RELAY_ABSENCE_MAX_TABLE_STATE_BYTES <= 2 * 1024 * 1024, 'per-table serialized state is capped at two MiB')
 
   const f = await fixture({ authorityCount: 1 })
+  const exactLeases = Array.from({ length: RELAY_ABSENCE_MAX_LEASE_STREAMS }, (_, index) => createLeaseFor(f, 0, {
+    sessionId: (index + 1).toString(16).padStart(64, '0'),
+    leaseSeq: index,
+    nonce: (index + RELAY_ABSENCE_MAX_LEASE_STREAMS + 1).toString(16).padStart(64, '0')
+  }))
   await f.authorities[0].stop()
   const base = f.persistences[0].snapshot()
   const exact = clone(base)
-  exact.tables[0].leaseHighWater = Array.from({ length: RELAY_ABSENCE_MAX_LEASE_STREAMS }, (_, index) => [`bounded-stream:${index}`, index])
+  exact.tables[0].leaseHighWater = exactLeases.map(lease => [
+    [lease.tableKey, lease.membershipEpoch, lease.playerId, lease.sessionId].join(':'),
+    lease.leaseSeq
+  ])
+  exact.tables[0].leases = exactLeases.map(lease => [
+    [lease.tableKey, lease.membershipEpoch, lease.playerId, lease.sessionId].join(':'),
+    lease
+  ])
   resignState(exact, f.relays[0])
   const exactAuthority = new RelayAbsenceAuthority({
     keyPair: f.relays[0],
@@ -1363,6 +1711,8 @@ test('relay absence resource-bound documentation stays in code parity', t => {
     ['artifact bytes', RELAY_ABSENCE_MAX_ARTIFACT_BYTES],
     ['artifact depth', RELAY_ABSENCE_MAX_ARTIFACT_DEPTH],
     ['retained entries per artifact map', RELAY_ABSENCE_MAX_RETAINED],
+    ['signed configs per table', RELAY_ABSENCE_MAX_POLICY_HISTORY],
+    ['signed catalogues per table', RELAY_ABSENCE_MAX_POLICY_HISTORY],
     ['lease streams per table', RELAY_ABSENCE_MAX_LEASE_STREAMS],
     ['persisted bytes per table', RELAY_ABSENCE_MAX_TABLE_STATE_BYTES],
     ['persisted bytes per relay', RELAY_ABSENCE_MAX_STATE_BYTES]
@@ -1448,7 +1798,7 @@ test('fixed-clock health creation is monotonic, durable, and retains the relay o
     healthProbe: healthyProbe,
     tableMember: tableMemberFor(f)
   })
-  await t.exception(upgraded.start(), /unknown or missing field/, 'state v2 rejects a partial high-water snapshot instead of guessing')
+  await t.exception(upgraded.start(), /unknown or missing field/, 'state v3 rejects a partial high-water snapshot instead of guessing')
   await stopAll(f)
 })
 
@@ -1936,13 +2286,14 @@ function createLeaseFor (f, index, fields = {}) {
     relayRosterSeq: f.roster.relayRosterSeq,
     activeRelayRosterHash: f.roster.activeRelayRosterHash,
     relayEpoch: f.roster.relayEpoch,
+    configFingerprint: artifactFingerprint(f.config),
     relayId: f.relayIds[index],
     relayBootEpoch: fields.relayBootEpoch ?? f.authorities[index].bootEpoch,
-    graceMs: RELAY_ABSENCE_DEFAULT_GRACE_MS,
+    graceMs: fields.graceMs ?? f.config.graceMs,
     issuedAt,
     expiresAt: fields.expiresAt ?? (issuedAt + 10_000),
     nonce: fields.nonce ?? '22'.repeat(32)
-  }, fields.playerKeyPair || f.player, { now: issuedAt })
+  }, fields.playerKeyPair || f.player, { now: issuedAt, config: f.config })
 }
 
 async function refreshHealth (f, count = 3) {
@@ -1982,9 +2333,23 @@ function verifyOpts (f, relayHealth) {
     now: f.clock.now,
     roster: f.roster,
     catalogue: f.catalogue,
+    config: f.config,
     relayHealth,
     certificateTtlMs: f.config.certificateTtlMs
   }
+}
+
+function uncheckedAbsenceCertificate (request, attestations) {
+  const artifact = {
+    domain: 'hiverelay.p2poker.relay-absence.v2',
+    version: 2,
+    kind: 'absence-certificate',
+    request,
+    attestations: attestations.slice().sort((a, b) => a.relayId.localeCompare(b.relayId)),
+    fingerprint: ''
+  }
+  artifact.fingerprint = artifactFingerprint({ ...artifact, fingerprint: undefined })
+  return artifact
 }
 
 function tableMemberFor (f) {

@@ -246,6 +246,18 @@ export class BareRelay extends EventEmitter {
 
   async start () {
     if (this.running) throw new Error('already running')
+    try {
+      return await this._startUnsafe()
+    } catch (err) {
+      try { await this.stop() } catch (rollbackErr) {
+        log.error('BareRelay startup rollback failed:', rollbackErr?.message || rollbackErr)
+      }
+      throw err
+    }
+  }
+
+  async _startUnsafe () {
+    if (this.running) throw new Error('already running')
     this._relayDiscoveryFlushed = false
     this._relayDiscoveryFlushedAt = 0
     this._relayAbsenceStopping = false
@@ -440,6 +452,7 @@ export class BareRelay extends EventEmitter {
         log.info('  http: http://127.0.0.1:' + port + '/status')
       } catch (err) {
         log.warn('  http start failed (continuing without):', err.message)
+        try { await this.httpServer.stop() } catch (_) {}
         this.httpServer = null
       }
     }
@@ -507,7 +520,12 @@ export class BareRelay extends EventEmitter {
   }
 
   async stop () {
-    if (!this.running && !this.store && !this.swarm && !this.serviceRegistry && !this._serviceProtocol) return
+    if (!this.running && !this.store && !this.swarm && !this.serviceRegistry && !this._serviceProtocol &&
+        !this._seedProtocol && !this._circuitRelay && !this._proofOfRelay && !this.relay && !this.seeder &&
+        !this.appRegistry && !this.appLifecycle && !this.federation && !this.httpServer && !this.swarmFirewall &&
+        !this._serviceContext && this.connections.size === 0 && this._pendingRequests.size === 0 &&
+        !this._discovery && !this._regionDiscovery && !this._foundationDiscovery &&
+        !this._epochDiscoveryTimer && this._epochDiscoveryTopics.size === 0) return
     this._relayAbsenceStopping = true
     this._relayDiscoveryFlushed = false
     this._relayDiscoveryFlushedAt = 0
@@ -523,14 +541,21 @@ export class BareRelay extends EventEmitter {
     if (this._serviceProtocol) { try { this._serviceProtocol.destroy() } catch (_) {} this._serviceProtocol = null }
     if (this.serviceRegistry) { try { await this.serviceRegistry.stopAll() } catch (_) {} this.serviceRegistry = null }
     this._serviceContext = null
-    if (this.relay) { try { await this.relay.stop() } catch (_) {} }
-    if (this.seeder) { try { await this.seeder.stop() } catch (_) {} }
+    if (this._seedProtocol) { try { this._seedProtocol.destroy() } catch (_) {} this._seedProtocol = null }
+    if (this._circuitRelay) { try { this._circuitRelay.destroy() } catch (_) {} this._circuitRelay = null }
+    if (this._proofOfRelay) { try { this._proofOfRelay.destroy() } catch (_) {} this._proofOfRelay = null }
+    if (this.relay) { try { await this.relay.stop() } catch (_) {} this.relay = null }
+    if (this.seeder) { try { await this.seeder.stop() } catch (_) {} this.seeder = null }
     if (this.swarm) { try { await this.swarm.destroy() } catch (_) {} this.swarm = null }
     if (this.swarmFirewall) { try { this.swarmFirewall.destroy() } catch (_) {} this.swarmFirewall = null }
-    if (this.appRegistry) { try { await this.appRegistry.save() } catch (_) {} }
+    if (this.appRegistry) { try { await this.appRegistry.save() } catch (_) {} this.appRegistry = null }
     if (this.store) { try { await this.store.close() } catch (_) {} this.store = null }
 
+    this.appLifecycle = null
+    this.connections.clear()
+    this._pendingRequests.clear()
     this.running = false
+    this.startedAt = null
     this.emit('stopped')
     log.info('BareRelay stopped.')
   }

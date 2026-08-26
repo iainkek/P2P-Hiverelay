@@ -107,7 +107,7 @@ export class PokerApp extends ServiceProvider {
   manifest () {
     return {
       name: 'poker',
-      version: '0.4.3',
+      version: '0.5.0',
       description: 'Card-blind signed-log substrate for turn-based games',
       capabilities: [
         'createTable', 'submitEntry', 'getLog', 'getState', 'listTables',
@@ -159,10 +159,20 @@ export class PokerApp extends ServiceProvider {
       clearInterval(this._reaper)
       this._reaper = null
     }
-    if (this.absenceAuthority && this.absenceAuthority.started) await this.absenceAuthority.stop()
-    this._tables.clear()
-    this._closedTables.clear()
-    this.node = null
+    const authority = this.absenceAuthority
+    let stopError = null
+    try {
+      if (authority && authority.started) await authority.stop()
+    } catch (err) {
+      stopError = err
+    } finally {
+      if (authority) authority._context = null
+      this.absenceAuthority = null
+      this._tables.clear()
+      this._closedTables.clear()
+      this.node = null
+    }
+    if (stopError) throw stopError
   }
 
   // ─── Public API ───────────────────────────────────────────────────────────

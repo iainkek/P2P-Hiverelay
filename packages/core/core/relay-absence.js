@@ -13,8 +13,8 @@
 import b4a from 'b4a'
 import sodium from 'sodium-universal'
 
-export const RELAY_ABSENCE_DOMAIN = 'hiverelay.p2poker.relay-absence.v1'
-export const RELAY_ABSENCE_PROTOCOL_VERSION = 1
+export const RELAY_ABSENCE_DOMAIN = 'hiverelay.p2poker.relay-absence.v2'
+export const RELAY_ABSENCE_PROTOCOL_VERSION = 2
 export const RELAY_ABSENCE_ROSTER_SIZE = 3
 export const RELAY_ABSENCE_QUORUM = 2
 export const RELAY_ABSENCE_DEFAULT_GRACE_MS = 60_000
@@ -39,11 +39,11 @@ const RELAY_ABSENCE_MAX_ARTIFACT_NODES = 4096
 // downstream consumer must additionally pin the reviewed feature commit.
 export const RELAY_ABSENCE_VERSION_MANIFEST = Object.freeze({
   artifact: 'p2poker-relay-absence',
-  artifactVersion: '1.2.1',
+  artifactVersion: '2.0.0',
   protocolDomain: RELAY_ABSENCE_DOMAIN,
   protocolVersion: RELAY_ABSENCE_PROTOCOL_VERSION,
   hiveRelayPackageVersion: '0.24.4',
-  pokerServiceManifestVersion: '0.4.3',
+  pokerServiceManifestVersion: '0.5.0',
   reviewedBaseCommit: '53a4ceb2941e677ba1195b7f264f20b20a655dc3',
   clientEntry: 'p2p-hiverelay-client/relay-absence.js',
   relayEntry: 'p2p-hiverelay/core/relay-absence-authority.js',
@@ -86,8 +86,8 @@ const IDENTIFIER = /^[a-z0-9][a-z0-9._:-]{0,63}$/i
 const COMMON_KEYS = ['domain', 'version', 'kind']
 const CATALOGUE_KEYS = [...COMMON_KEYS, 'tableKey', 'authority', 'catalogueSeq', 'relays', 'issuedAt', 'expiresAt', 'nonce', 'signature']
 const CONFIG_KEYS = [...COMMON_KEYS, 'tableKey', 'authority', 'configSeq', 'graceMs', 'maxLeaseTtlMs', 'certificateTtlMs', 'rotationPolicy', 'rotationGraceMs', 'catalogueHash', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'relayIds', 'issuedAt', 'expiresAt', 'nonce', 'signature']
-const LEASE_KEYS = [...COMMON_KEYS, 'tableKey', 'handId', 'membershipEpoch', 'playerId', 'sessionId', 'leaseSeq', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'relayId', 'relayBootEpoch', 'graceMs', 'issuedAt', 'expiresAt', 'nonce', 'signature']
-const REQUEST_KEYS = [...COMMON_KEYS, 'tableKey', 'handId', 'membershipEpoch', 'playerId', 'sessionId', 'leaseSeq', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'graceMs', 'leaseIssuedAt', 'leaseExpiresAt', 'issuedAtBoundary', 'issuedAt', 'expiresAt', 'nonce']
+const LEASE_KEYS = [...COMMON_KEYS, 'tableKey', 'handId', 'membershipEpoch', 'playerId', 'sessionId', 'leaseSeq', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'configFingerprint', 'relayId', 'relayBootEpoch', 'graceMs', 'issuedAt', 'expiresAt', 'nonce', 'signature']
+const REQUEST_KEYS = [...COMMON_KEYS, 'tableKey', 'handId', 'membershipEpoch', 'playerId', 'sessionId', 'leaseSeq', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'configFingerprint', 'graceMs', 'leaseIssuedAt', 'leaseExpiresAt', 'issuedAtBoundary', 'issuedAt', 'expiresAt', 'nonce']
 const ATTESTATION_KEYS = [...COMMON_KEYS, 'request', 'requestFingerprint', 'relayId', 'relayBootEpoch', 'lastLeaseFingerprint', 'issuedAt', 'expiresAt', 'signature']
 const CERTIFICATE_KEYS = [...COMMON_KEYS, 'request', 'attestations', 'fingerprint']
 const HEALTH_KEYS = [...COMMON_KEYS, 'tableKey', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'relayId', 'relayBootEpoch', 'healthy', 'discoveryCapable', 'issuedAt', 'expiresAt', 'nonce', 'signature']
@@ -302,6 +302,7 @@ export function createLivenessLease (fields, playerKeyPair, opts = {}) {
     relayRosterSeq: fields?.relayRosterSeq,
     activeRelayRosterHash: fields?.activeRelayRosterHash,
     relayEpoch: fields?.relayEpoch,
+    configFingerprint: fields?.configFingerprint ?? (opts.config ? artifactFingerprint(opts.config) : undefined),
     relayId: fields?.relayId,
     relayBootEpoch: fields?.relayBootEpoch,
     graceMs: fields?.graceMs,
@@ -338,6 +339,7 @@ export function normalizeLivenessLease (lease, opts = {}) {
     relayRosterSeq: uint(lease.relayRosterSeq, 'relayRosterSeq'),
     activeRelayRosterHash: hexBytes(lease.activeRelayRosterHash, 32, 'activeRelayRosterHash'),
     relayEpoch: uint(lease.relayEpoch, 'relayEpoch'),
+    configFingerprint: hexBytes(lease.configFingerprint, 32, 'configFingerprint'),
     relayId: keyHex(lease.relayId, 'relayId'),
     relayBootEpoch: positiveUint(lease.relayBootEpoch, 'relayBootEpoch'),
     graceMs: positiveMs(lease.graceMs, 'graceMs'),
@@ -348,6 +350,7 @@ export function normalizeLivenessLease (lease, opts = {}) {
   if (opts.roster) assertRosterContext(out, opts.roster)
   if (opts.relayId && out.relayId !== keyHex(opts.relayId, 'expected relayId')) throw new Error('wrong relay')
   if (opts.relayBootEpoch != null && out.relayBootEpoch !== positiveUint(opts.relayBootEpoch, 'expected relayBootEpoch')) throw new Error('stale relay boot epoch')
+  if (opts.configFingerprint != null && out.configFingerprint !== hexBytes(opts.configFingerprint, 32, 'expected configFingerprint')) throw new Error('config fingerprint mismatch')
   if (opts.graceMs != null && out.graceMs !== positiveMs(opts.graceMs, 'expected graceMs')) throw new Error('grace mismatch')
   if (opts.signature !== false) out.signature = signatureHex(lease.signature)
   return Object.freeze(out)
@@ -373,6 +376,7 @@ export function createAbsenceRequest (lease, opts = {}) {
     relayRosterSeq: item.relayRosterSeq,
     activeRelayRosterHash: item.activeRelayRosterHash,
     relayEpoch: item.relayEpoch,
+    configFingerprint: item.configFingerprint,
     graceMs: item.graceMs,
     leaseIssuedAt: item.issuedAt,
     leaseExpiresAt: item.expiresAt,
@@ -423,6 +427,7 @@ export function normalizeAbsenceRequest (request, opts = {}) {
     relayRosterSeq: uint(request.relayRosterSeq, 'relayRosterSeq'),
     activeRelayRosterHash: hexBytes(request.activeRelayRosterHash, 32, 'activeRelayRosterHash'),
     relayEpoch: uint(request.relayEpoch, 'relayEpoch'),
+    configFingerprint: hexBytes(request.configFingerprint, 32, 'configFingerprint'),
     graceMs,
     leaseIssuedAt,
     leaseExpiresAt,
@@ -432,7 +437,9 @@ export function normalizeAbsenceRequest (request, opts = {}) {
     nonce: hexBytes(request.nonce, 32, 'nonce')
   })
   if (opts.roster) assertRosterContext(out, opts.roster)
+  if (opts.configFingerprint != null && out.configFingerprint !== hexBytes(opts.configFingerprint, 32, 'expected configFingerprint')) throw new Error('config fingerprint mismatch')
   if (opts.graceMs != null && out.graceMs !== positiveMs(opts.graceMs, 'expected graceMs')) throw new Error('grace mismatch')
+  if (opts.maxLeaseTtlMs != null && leaseExpiresAt - leaseIssuedAt > positiveMs(opts.maxLeaseTtlMs, 'expected maxLeaseTtlMs')) throw new Error('lease validity too long')
   return out
 }
 
@@ -533,9 +540,24 @@ export function verifyAbsenceCertificate (certificate, opts = {}) {
     if (computeActiveRelayRosterHash(roster.tableKey, roster.relayIds, catalogue) !== roster.activeRelayRosterHash) {
       throw new Error('active relay roster hash mismatch')
     }
+    const configCheck = verifyAbsenceConfig(opts.config, {
+      catalogue,
+      now: opts.now,
+      allowExpired: historicalReplay
+    })
+    if (!configCheck.ok) throw new Error('signed absence policy config required: ' + configCheck.reason)
+    const config = configCheck.config
+    if (config.tableKey !== roster.tableKey) throw new Error('config table mismatch')
+    const configFingerprint = artifactFingerprint(config)
     const verifyOpts = {
       ...opts,
       roster,
+      catalogue,
+      config,
+      configFingerprint,
+      graceMs: config.graceMs,
+      maxLeaseTtlMs: config.maxLeaseTtlMs,
+      certificateTtlMs: config.certificateTtlMs,
       // Live acceptance is bound to the newest fresh healthy boot. Historical
       // replay instead verifies the already-signed fact against its archived
       // roster/catalogue and must not change when a relay later restarts.
@@ -1389,6 +1411,7 @@ export function absenceContextFingerprint (request) {
     relayRosterSeq: normalized.relayRosterSeq,
     activeRelayRosterHash: normalized.activeRelayRosterHash,
     relayEpoch: normalized.relayEpoch,
+    configFingerprint: normalized.configFingerprint,
     graceMs: normalized.graceMs,
     leaseIssuedAt: normalized.leaseIssuedAt,
     leaseExpiresAt: normalized.leaseExpiresAt,
@@ -1470,7 +1493,7 @@ function signArtifact (artifact, keyPair) {
 }
 
 function assertLeaseMatchesRequest (lease, request) {
-  for (const key of ['tableKey', 'handId', 'membershipEpoch', 'playerId', 'sessionId', 'leaseSeq', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'graceMs']) {
+  for (const key of ['tableKey', 'handId', 'membershipEpoch', 'playerId', 'sessionId', 'leaseSeq', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'configFingerprint', 'graceMs']) {
     if (lease[key] !== request[key]) throw new Error('lease/request context mismatch')
   }
   if (lease.issuedAt !== request.leaseIssuedAt || lease.expiresAt !== request.leaseExpiresAt) throw new Error('lease/request boundary mismatch')

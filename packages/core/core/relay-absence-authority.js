@@ -21,6 +21,7 @@ import {
   RelayAbsenceReplayGuard,
   absenceContextFingerprint,
   artifactFingerprint,
+  computeActiveRelayRosterHash,
   createAbsenceAttestation,
   createHealthEquivocationEvidence,
   createRelayHealth,
@@ -35,18 +36,22 @@ import {
   relayRosterTuple,
   selectExpiredRelayEvidence,
   verifyAbsenceCertificate,
+  verifyAbsenceAttestation,
   verifyAbsenceConfig,
   verifyAbsenceRequest,
   verifyLivenessLease,
+  verifyRelayCatalogue,
   verifyRelayHealth,
   verifyRelayRemovalEvidence,
   verifyRotationCertificate,
+  verifyRotationApproval,
   verifyRotationRequest
 } from './relay-absence.js'
 
-export const RELAY_ABSENCE_STATE_VERSION = 2
+export const RELAY_ABSENCE_STATE_VERSION = 3
 export const RELAY_ABSENCE_STATE_FILE = 'poker-relay-absence-state.json'
 export const RELAY_ABSENCE_MAX_RETAINED = 8
+export const RELAY_ABSENCE_MAX_POLICY_HISTORY = 8
 export const RELAY_ABSENCE_MAX_LEASE_STREAMS = 128
 export const RELAY_ABSENCE_MAX_TABLES = 1024
 export const RELAY_ABSENCE_MAX_TABLE_STATE_BYTES = 2 * 1024 * 1024
@@ -58,6 +63,8 @@ const TABLE_STATE_KEYS = [
   'tableKey',
   'config',
   'catalogue',
+  'configHistory',
+  'catalogueHistory',
   'roster',
   'leaseHighWater',
   'leases',
@@ -147,15 +154,20 @@ export class RelayAbsenceAuthority {
 
   async stop (serialized) {
     if (serialized !== SERIALIZED) return this._serialize(() => this.stop(SERIALIZED))
-    if (!this.started) return
+    if (!this.started) {
+      this._context = null
+      return
+    }
     const before = this._stateData()
     try {
       this._prune()
       await this._save()
       this.started = false
+      this._context = null
     } catch (err) {
       try { this._hydrateData(before) } catch {}
       this.started = false
+      this._context = null
       this.persistenceFaulted = true
       throw err
     }
@@ -188,10 +200,22 @@ export class RelayAbsenceAuthority {
       // not bypass quorum rotation by changing the active roster tuple.
       if (!sameRoster(existing.roster, checked.roster)) return diagnostic('configure', 'roster', 'rotation-certificate-required', { paused: true })
     }
+    const configFingerprint = artifactFingerprint(next)
+    const catalogueFingerprint = artifactFingerprint(checked.catalogue)
+    if (existing && !existing.configHistory.has(configFingerprint) &&
+        existing.configHistory.size >= RELAY_ABSENCE_MAX_POLICY_HISTORY) {
+      return diagnostic('configure', 'capacity', 'policy-history-capacity', { paused: true })
+    }
+    if (existing && !existing.catalogueHistory.has(catalogueFingerprint) &&
+        existing.catalogueHistory.size >= RELAY_ABSENCE_MAX_POLICY_HISTORY) {
+      return diagnostic('configure', 'capacity', 'catalogue-history-capacity', { paused: true })
+    }
     const before = this._stateData()
     const record = existing || newTableRecord(next.tableKey)
     record.config = next
     record.catalogue = checked.catalogue
+    record.configHistory.set(configFingerprint, next)
+    record.catalogueHistory.set(catalogueFingerprint, checked.catalogue)
     record.roster = existing ? existing.roster : checked.roster
     this.tables.set(next.tableKey, record)
     const saved = await this._commitOrRollback(before, 'configure', next.tableKey)
@@ -321,6 +345,7 @@ export class RelayAbsenceAuthority {
       roster: record.roster,
       relayId: this.relayId,
       relayBootEpoch: this.bootEpoch,
+      configFingerprint: artifactFingerprint(record.config),
       graceMs: record.config.graceMs,
       maxLeaseTtlMs: record.config.maxLeaseTtlMs
     })
@@ -373,7 +398,9 @@ export class RelayAbsenceAuthority {
     const checkedRequest = verifyAbsenceRequest(args.request, {
       now,
       roster: record.roster,
+      configFingerprint: artifactFingerprint(record.config),
       graceMs: record.config.graceMs,
+      maxLeaseTtlMs: record.config.maxLeaseTtlMs,
       certificateTtlMs: record.config.certificateTtlMs
     })
     if (!checkedRequest.ok) return checkedRequest
@@ -415,6 +442,7 @@ export class RelayAbsenceAuthority {
       }, {
         now,
         roster: record.roster,
+        configFingerprint: artifactFingerprint(record.config),
         graceMs: record.config.graceMs,
         maxLeaseTtlMs: record.config.maxLeaseTtlMs,
         certificateTtlMs: record.config.certificateTtlMs,
@@ -448,25 +476,26 @@ export class RelayAbsenceAuthority {
     const recordResult = this._activeTable(tableKey, now)
     if (!recordResult.ok) return recordResult
     const record = recordResult.record
-    const ownAttestation = args.certificate?.attestations?.find(item => item?.relayId === this.relayId)
-    if (ownAttestation && ownAttestation.relayBootEpoch !== this.bootEpoch) {
-      return diagnostic('absence', 'certificate', 'stale-relay-boot-epoch', { paused: true })
+    const policy = policyForFingerprint(record, args.certificate?.request?.configFingerprint)
+    if (!policy) return diagnostic('absence', 'certificate', 'unknown-policy-history', { paused: true })
+    const certificateRoster = rosterForContext(record, args.certificate?.request)
+    if (!certificateRoster) return diagnostic('absence', 'certificate', 'unknown-roster-history', { paused: true })
+    if (record.certificates.size >= this.maxRetained) {
+      return diagnostic('absence', 'capacity', 'certificate-capacity', { paused: true })
     }
     const beforeGuard = record.replayGuard.snapshot()
     const checked = verifyAbsenceCertificate(args.certificate, {
       now,
-      roster: record.roster,
-      catalogue: record.catalogue,
-      relayHealth: [...record.relayHealth.values()],
-      requireRelayHealth: true,
-      certificateTtlMs: record.config.certificateTtlMs,
+      allowExpired: true,
+      roster: certificateRoster,
+      catalogue: policy.catalogue,
+      config: policy.config,
       replayGuard: record.replayGuard,
       consume: true
     })
     if (!checked.ok) return checked
     const before = this._stateData({ replayOverride: new Map([[tableKey, beforeGuard]]) })
     record.certificates.set(checked.fingerprint, checked.certificate)
-    trimMap(record.certificates, this.maxRetained)
     const saved = await this._commitOrRollback(before, 'absence-certificate', tableKey)
     if (!saved.ok) return saved
     return { ok: true, certificateFingerprint: checked.fingerprint }
@@ -503,6 +532,9 @@ export class RelayAbsenceAuthority {
     const existingLock = record.transitionLocks.get(tupleKey)
     if (existingLock && existingLock.successorFingerprint !== successorFingerprint) {
       return diagnostic('relay-roster', 'transition-lock', 'conflicting-successor', { paused: true })
+    }
+    if (!existingLock && record.transitionLocks.size >= this.maxRetained) {
+      return diagnostic('relay-roster', 'capacity', 'transition-lock-capacity', { paused: true })
     }
     if (existingLock?.approval?.relayBootEpoch === this.bootEpoch &&
         existingLock.requestFingerprint === suppliedRequestFingerprint) {
@@ -573,6 +605,9 @@ export class RelayAbsenceAuthority {
         })
       }
     }
+    if (!record.issuedRotation.has(requestFingerprint) && record.issuedRotation.size >= this.maxRetained) {
+      return diagnostic('relay-roster', 'capacity', 'issuance-capacity', { paused: true })
+    }
     let approval
     try {
       approval = createRotationApproval(request, this.keyPair, {
@@ -601,7 +636,6 @@ export class RelayAbsenceAuthority {
       certificateFingerprint: null,
       lockedAt: now
     })
-    trimMap(record.issuedRotation, this.maxRetained)
     const saved = await this._commitOrRollback(before, 'rotation-approval', tableKey)
     if (!saved.ok) return saved
     return { ok: true, approval, request, requestFingerprint }
@@ -625,6 +659,9 @@ export class RelayAbsenceAuthority {
     const existingLock = existingRecord.transitionLocks.get(tupleKey)
     if (existingLock && existingLock.successorFingerprint !== successorFingerprint) {
       return diagnostic('relay-roster', 'transition-lock', 'conflicting-successor', { paused: true })
+    }
+    if (!existingLock && existingRecord.transitionLocks.size >= this.maxRetained) {
+      return diagnostic('relay-roster', 'capacity', 'transition-lock-capacity', { paused: true })
     }
     const requestedNext = args.certificate?.request
     if (existingLock && requestedNext && existingRecord.roster.relayRosterSeq === requestedNext.nextRelayRosterSeq &&
@@ -650,14 +687,20 @@ export class RelayAbsenceAuthority {
     const recordResult = this._activeTable(tableKey, now)
     if (!recordResult.ok) return recordResult
     const record = recordResult.record
+    const policy = policyForFingerprint(record, args.certificate?.request?.configFingerprint)
+    if (!policy) return diagnostic('relay-roster', 'rotation-policy', 'unknown-policy-history', { paused: true })
+    const priorRoster = record.roster
+    if (record.rotations.size >= this.maxRetained) {
+      return diagnostic('relay-roster', 'capacity', 'rotation-capacity', { paused: true })
+    }
     const checked = verifyRotationCertificate(args.certificate, {
       now,
       // Applying an already quorum-signed rotation is deterministic historical
       // replay. A survivor restart must not strand it on the prior roster.
       allowExpired: true,
-      roster: record.roster,
-      catalogue: record.catalogue,
-      config: record.config,
+      roster: priorRoster,
+      catalogue: policy.catalogue,
+      config: policy.config,
       relayHealth: [...record.relayHealth.values()],
       removalEvidence: [...record.removalEvidence.values()],
       requireRelayHealth: true
@@ -676,7 +719,7 @@ export class RelayAbsenceAuthority {
         checked.certificate.request,
         checked.certificate.replacementHealth,
         checked.certificate.approvals,
-        { now, catalogue: record.catalogue, config: record.config }
+        { now, catalogue: policy.catalogue, config: policy.config }
       )
       if (!activationProof || activationProof.ok === false) {
         throw new Error(activationProof?.reason || 'invalid relay activation proof')
@@ -710,7 +753,6 @@ export class RelayAbsenceAuthority {
     record.relayHealth = new Map()
     record.relayHealthEquivocations = new Map()
     record.removalEvidence = successorEvidence
-    trimMap(record.rotations, this.maxRetained)
     const saved = await this._commitOrRollback(before, 'rotation-apply', tableKey)
     if (!saved.ok) return saved
     return { ok: true, roster: checked.roster, certificateFingerprint: checked.fingerprint }
@@ -806,9 +848,7 @@ export class RelayAbsenceAuthority {
       }
       for (const [key, item] of record.issuedAbsence) if (item.expiresAt < now) record.issuedAbsence.delete(key)
       for (const [key, item] of record.issuedRotation) if (item.expiresAt < now) record.issuedRotation.delete(key)
-      for (const [key, certificate] of record.certificates) if (certificate.request.expiresAt < now) record.certificates.delete(key)
       pruneExpiredTransitionRequests(record, now)
-      trimMap(record.transitionLocks, this.maxRetained)
     }
   }
 
@@ -819,6 +859,8 @@ export class RelayAbsenceAuthority {
         tableKey: record.tableKey,
         config: record.config,
         catalogue: record.catalogue,
+        configHistory: sortedEntries(record.configHistory),
+        catalogueHistory: sortedEntries(record.catalogueHistory),
         roster: record.roster,
         leaseHighWater: sortedEntries(record.leaseHighWater),
         leases: sortedEntries(record.leases),
@@ -878,78 +920,19 @@ export class RelayAbsenceAuthority {
   _hydrateData (data) {
     assertExactFields(data, STATE_DATA_KEYS, 'relay absence state data')
     if (!Number.isSafeInteger(data.bootEpoch) || data.bootEpoch < 0) throw new Error('bad persisted boot epoch')
+    if (!Number.isSafeInteger(data.generation) || data.generation < 0) throw new Error('bad persisted generation')
     if (!Array.isArray(data.tables)) throw new Error('bad persisted tables')
     if (data.tables.length > this.maxTables) throw new Error('persisted tables exceed configured limit')
     const tables = new Map()
     for (const item of data.tables) {
-      assertPersistedTableBounds(item, this)
-      const checked = verifyAbsenceConfig(item.config, {
-        catalogue: item.catalogue,
-        now: Math.min(item.config?.expiresAt || 0, item.catalogue?.expiresAt || 0),
-        allowExpired: true
-      })
-      if (!checked.ok) throw new Error('bad persisted absence config: ' + checked.reason)
-      const roster = relayRosterTuple(item.roster)
-      if (roster.tableKey !== checked.config.tableKey) throw new Error('bad persisted roster table')
-      const record = newTableRecord(checked.config.tableKey)
-      record.config = checked.config
-      record.catalogue = checked.catalogue
-      record.roster = roster
-      record.leaseHighWater = mapFromEntries(item.leaseHighWater, 'leaseHighWater')
-      record.leases = mapFromEntries(item.leases, 'leases')
-      if (record.leaseHighWater.size > this.maxLeaseStreams || record.leases.size > this.maxLeaseStreams) {
-        throw new Error('persisted lease streams exceed configured limit')
-      }
-      record.relayHealth = mapFromEntries(item.relayHealth, 'relayHealth')
-      record.relayHealthEquivocations = mapFromEntries(item.relayHealthEquivocations, 'relayHealthEquivocations')
-      for (const [relayId, marker] of record.relayHealthEquivocations) {
-        if (!/^[0-9a-f]{64}$/i.test(relayId) || !marker ||
-            !Number.isSafeInteger(marker.relayBootEpoch) || marker.relayBootEpoch <= 0 ||
-            !Number.isSafeInteger(marker.issuedAt) || marker.issuedAt < 0 ||
-            (marker.evidence != null && marker.evidence.relayId !== relayId)) {
-          throw new Error('bad persisted relay health equivocation')
-        }
-      }
-      record.removalEvidence = mapFromEntries(item.removalEvidence, 'removalEvidence')
-      for (const [relayId, evidence] of record.removalEvidence) {
-        const checkedEvidence = verifyRelayRemovalEvidence(evidence, {
-          now: evidence?.expiresAt || 0,
-          roster
-        })
-        if (!/^[0-9a-f]{64}$/i.test(relayId) || !checkedEvidence.ok || checkedEvidence.evidence.relayId !== relayId) {
-          throw new Error('bad persisted relay removal evidence')
-        }
-        record.removalEvidence.set(relayId, checkedEvidence.evidence)
-      }
-      for (const [relayId, marker] of record.relayHealthEquivocations) {
-        if (marker.evidence != null) {
-          const retained = record.removalEvidence.get(relayId)
-          if (!retained || artifactFingerprint(marker.evidence) !== artifactFingerprint(retained)) {
-            throw new Error('persisted equivocation evidence mismatch')
-          }
-          marker.evidence = retained
-        }
-      }
-      const persistedHealthHighWater = item.healthIssuedAtHighWater
-      if (!Number.isSafeInteger(persistedHealthHighWater) || persistedHealthHighWater < -1) {
-        throw new Error('bad persisted relay health high-water')
-      }
-      record.healthIssuedAtHighWater = Math.max(
-        persistedHealthHighWater,
-        record.relayHealth.get(this.relayId)?.issuedAt ?? -1
-      )
-      record.issuedAbsence = mapFromEntries(item.issuedAbsence, 'issuedAbsence')
-      record.issuedRotation = mapFromEntries(item.issuedRotation, 'issuedRotation')
-      record.certificates = mapFromEntries(item.certificates, 'certificates')
-      record.rotations = mapFromEntries(item.rotations, 'rotations')
-      record.transitionLocks = mapFromEntries(item.transitionLocks, 'transitionLocks')
-      for (const [tupleKey, lock] of record.transitionLocks) validateTransitionLock(tupleKey, lock)
-      record.replayGuard = new RelayAbsenceReplayGuard(item.replayGuard, { maxEntries: RELAY_ABSENCE_MAX_REPLAY_ENTRIES })
+      const record = hydrateTableRecord(item, this)
       if (tables.has(record.tableKey)) throw new Error('duplicate persisted table')
       tables.set(record.tableKey, record)
     }
+    // Publish the hydrated snapshot only after every scalar and every table
+    // has passed validation. A signed-but-poisoned snapshot must not leave a
+    // partially advanced epoch, generation, or table map behind.
     this.bootEpoch = data.bootEpoch
-    if (!Number.isSafeInteger(data.generation) || data.generation < 0) throw new Error('bad persisted generation')
     this.generation = data.generation
     this.tables = tables
   }
@@ -1096,6 +1079,8 @@ function newTableRecord (tableKey) {
     tableKey,
     config: null,
     catalogue: null,
+    configHistory: new Map(),
+    catalogueHistory: new Map(),
     roster: null,
     leaseHighWater: new Map(),
     leases: new Map(),
@@ -1110,6 +1095,369 @@ function newTableRecord (tableKey) {
     transitionLocks: new Map(),
     replayGuard: new RelayAbsenceReplayGuard(undefined, { maxEntries: RELAY_ABSENCE_MAX_REPLAY_ENTRIES })
   }
+}
+
+function hydrateTableRecord (item, authority) {
+  assertPersistedTableBounds(item, authority)
+  if (typeof item.tableKey !== 'string' || !/^[0-9a-f]{64}$/.test(item.tableKey)) {
+    throw new Error('bad persisted table key')
+  }
+
+  const catalogueHistory = mapFromEntries(item.catalogueHistory, 'catalogueHistory')
+  for (const [fingerprint, value] of catalogueHistory) {
+    assertFingerprintKey(fingerprint, 'catalogue history')
+    const checked = verifyRelayCatalogue(value, {
+      now: Math.max(value?.issuedAt || 0, 0),
+      allowExpired: true
+    })
+    if (!checked.ok || artifactFingerprint(checked.catalogue) !== fingerprint || checked.catalogue.tableKey !== item.tableKey) {
+      throw new Error('bad persisted relay catalogue history')
+    }
+    catalogueHistory.set(fingerprint, checked.catalogue)
+  }
+
+  const configHistory = mapFromEntries(item.configHistory, 'configHistory')
+  const referencedCatalogues = new Set()
+  for (const [fingerprint, value] of configHistory) {
+    assertFingerprintKey(fingerprint, 'config history')
+    const catalogue = catalogueHistory.get(String(value?.catalogueHash || '').toLowerCase())
+    if (!catalogue) throw new Error('persisted config catalogue missing')
+    const checked = verifyAbsenceConfig(value, {
+      catalogue,
+      now: Math.max(value?.issuedAt || 0, catalogue.issuedAt),
+      allowExpired: true
+    })
+    if (!checked.ok || artifactFingerprint(checked.config) !== fingerprint || checked.config.tableKey !== item.tableKey) {
+      throw new Error('bad persisted absence config history')
+    }
+    referencedCatalogues.add(checked.config.catalogueHash)
+    configHistory.set(fingerprint, checked.config)
+  }
+  if (referencedCatalogues.size !== catalogueHistory.size ||
+      [...catalogueHistory.keys()].some(fingerprint => !referencedCatalogues.has(fingerprint))) {
+    throw new Error('persisted catalogue history is not referenced by config history')
+  }
+
+  const currentConfigFingerprint = safeArtifactFingerprint(item.config)
+  const currentCatalogueFingerprint = safeArtifactFingerprint(item.catalogue)
+  const config = configHistory.get(currentConfigFingerprint)
+  const catalogue = catalogueHistory.get(currentCatalogueFingerprint)
+  if (!config || !catalogue || config.catalogueHash !== currentCatalogueFingerprint ||
+      artifactFingerprint(config) !== artifactFingerprint(item.config) ||
+      artifactFingerprint(catalogue) !== artifactFingerprint(item.catalogue)) {
+    throw new Error('persisted current policy is not in history')
+  }
+
+  const roster = validatePersistedRoster(item.roster, item.tableKey, catalogue)
+  const record = newTableRecord(item.tableKey)
+  record.config = config
+  record.catalogue = catalogue
+  record.configHistory = configHistory
+  record.catalogueHistory = catalogueHistory
+  record.roster = roster
+
+  const orderedConfigs = [...configHistory.values()].sort((a, b) => a.configSeq - b.configSeq)
+  if (orderedConfigs.length === 0) throw new Error('persisted config history is empty')
+  const configSequences = new Set()
+  const configRosters = orderedConfigs.map(historicalConfig => {
+    if (configSequences.has(historicalConfig.configSeq)) throw new Error('persisted config sequence equivocation')
+    configSequences.add(historicalConfig.configSeq)
+    return validatePersistedRoster(historicalConfig, item.tableKey,
+      catalogueHistory.get(historicalConfig.catalogueHash))
+  })
+  if (config.configSeq !== orderedConfigs[orderedConfigs.length - 1].configSeq) {
+    throw new Error('persisted current config is not newest')
+  }
+  const rosterHistory = [configRosters[0]]
+
+  const rawRotations = mapFromEntries(item.rotations, 'rotations')
+  const rotations = new Map()
+  const rotationTuples = new Set()
+  const orderedRotations = [...rawRotations.entries()].sort((a, b) =>
+    Number(a[1]?.request?.currentRelayRosterSeq || 0) - Number(b[1]?.request?.currentRelayRosterSeq || 0))
+  for (const [fingerprint, value] of orderedRotations) {
+    assertFingerprintKey(fingerprint, 'rotation')
+    const policy = policyFromMaps(configHistory, catalogueHistory, value?.request?.configFingerprint)
+    const priorRoster = findRosterForContext(rosterHistory, value?.request, 'current')
+    const terminalRoster = rosterHistory[rosterHistory.length - 1]
+    if (!policy || !priorRoster || !sameRoster(priorRoster, terminalRoster)) {
+      throw new Error('persisted rotation history is incomplete or non-linear')
+    }
+    const tupleKey = relayRotationTupleKey(value.request)
+    if (rotationTuples.has(tupleKey)) throw new Error('duplicate persisted rotation tuple')
+    rotationTuples.add(tupleKey)
+    const checked = verifyRotationCertificate(value, {
+      now: Math.max(value?.request?.issuedAt || 0, 0),
+      allowExpired: true,
+      roster: priorRoster,
+      catalogue: policy.catalogue,
+      config: policy.config
+    })
+    if (!checked.ok || checked.fingerprint !== fingerprint) throw new Error('bad persisted rotation certificate')
+    rotations.set(fingerprint, checked.certificate)
+    rosterHistory.push(validatePersistedRoster(checked.roster, item.tableKey, policy.catalogue))
+  }
+  record.rotations = rotations
+  for (const configRoster of configRosters) {
+    if (!findRosterForContext(rosterHistory, configRoster)) throw new Error('persisted config roster is not derivable')
+  }
+  if (!sameRoster(rosterHistory[rosterHistory.length - 1], roster)) {
+    throw new Error('persisted current roster is not the terminal rotation roster')
+  }
+
+  const leaseHighWater = mapFromEntries(item.leaseHighWater, 'leaseHighWater')
+  for (const [key, value] of leaseHighWater) {
+    if (!/^[0-9a-f]{64}:[0-9]+:[0-9a-f]{64}:[0-9a-f]{64}$/.test(key) ||
+        !Number.isSafeInteger(value) || value < 0) throw new Error('bad persisted lease high-water')
+  }
+  const leases = mapFromEntries(item.leases, 'leases')
+  if (leases.size !== leaseHighWater.size) throw new Error('persisted lease stream relation mismatch')
+  for (const [key, value] of leases) {
+    const policy = policyFromMaps(configHistory, catalogueHistory, value?.configFingerprint)
+    const leaseRoster = findRosterForContext(rosterHistory, value)
+    if (!policy || !leaseRoster) throw new Error('persisted lease policy or roster missing')
+    const checked = verifyLivenessLease(value, {
+      now: Math.max(value?.issuedAt || 0, 0),
+      allowExpired: true,
+      roster: leaseRoster,
+      relayId: authority.relayId,
+      configFingerprint: artifactFingerprint(policy.config),
+      graceMs: policy.config.graceMs,
+      maxLeaseTtlMs: policy.config.maxLeaseTtlMs
+    })
+    if (!checked.ok || leaseStreamKey(checked.artifact) !== key ||
+        leaseHighWater.get(key) !== checked.artifact.leaseSeq) {
+      throw new Error('bad persisted liveness lease')
+    }
+    leases.set(key, checked.artifact)
+  }
+  record.leaseHighWater = leaseHighWater
+  record.leases = leases
+
+  const relayHealth = mapFromEntries(item.relayHealth, 'relayHealth')
+  for (const [relayId, value] of relayHealth) {
+    assertFingerprintKey(relayId, 'relay health')
+    const checked = verifyRelayHealth(value, {
+      now: Math.max(value?.issuedAt || 0, 0),
+      allowExpired: true,
+      roster
+    })
+    if (!checked.ok || checked.artifact.relayId !== relayId) throw new Error('bad persisted relay health')
+    relayHealth.set(relayId, checked.artifact)
+  }
+  record.relayHealth = relayHealth
+
+  const removalEvidence = mapFromEntries(item.removalEvidence, 'removalEvidence')
+  for (const [relayId, value] of removalEvidence) {
+    assertFingerprintKey(relayId, 'relay removal evidence')
+    const checked = verifyRelayRemovalEvidence(value, {
+      now: Math.max(value?.expiresAt || 0, 0),
+      allowExpired: true,
+      roster
+    })
+    if (!checked.ok || checked.evidence.relayId !== relayId) throw new Error('bad persisted relay removal evidence')
+    removalEvidence.set(relayId, checked.evidence)
+  }
+  record.removalEvidence = removalEvidence
+
+  const equivocations = mapFromEntries(item.relayHealthEquivocations, 'relayHealthEquivocations')
+  for (const [relayId, marker] of equivocations) {
+    assertFingerprintKey(relayId, 'relay health equivocation')
+    assertExactFields(marker, ['relayBootEpoch', 'issuedAt', 'evidence'], 'persisted relay health equivocation')
+    if (!Number.isSafeInteger(marker.relayBootEpoch) || marker.relayBootEpoch <= 0 ||
+        !Number.isSafeInteger(marker.issuedAt) || marker.issuedAt < 0 || marker.evidence == null) {
+      throw new Error('bad persisted relay health equivocation')
+    }
+    const retained = removalEvidence.get(relayId)
+    if (!retained || retained.evidenceType !== 'health-equivocation' ||
+        retained.relayBootEpoch !== marker.relayBootEpoch || retained.observedAt !== marker.issuedAt ||
+        artifactFingerprint(retained) !== artifactFingerprint(marker.evidence)) {
+      throw new Error('persisted equivocation evidence mismatch')
+    }
+    equivocations.set(relayId, { ...marker, evidence: retained })
+  }
+  record.relayHealthEquivocations = equivocations
+
+  if (!Number.isSafeInteger(item.healthIssuedAtHighWater) || item.healthIssuedAtHighWater < -1 ||
+      item.healthIssuedAtHighWater < (relayHealth.get(authority.relayId)?.issuedAt ?? -1)) {
+    throw new Error('bad persisted relay health high-water')
+  }
+  record.healthIssuedAtHighWater = item.healthIssuedAtHighWater
+
+  const issuedAbsence = mapFromEntries(item.issuedAbsence, 'issuedAbsence')
+  for (const [fingerprint, value] of issuedAbsence) {
+    assertFingerprintKey(fingerprint, 'issued absence')
+    assertExactFields(value, ['expiresAt', 'attestation'], 'persisted issued absence')
+    const policy = policyFromMaps(configHistory, catalogueHistory, value?.attestation?.request?.configFingerprint)
+    const requestRoster = findRosterForContext(rosterHistory, value?.attestation?.request)
+    if (!policy || !requestRoster) throw new Error('persisted absence policy or roster missing')
+    const checked = verifyAbsenceAttestation(value.attestation, {
+      now: Math.max(value?.attestation?.issuedAt || 0, 0),
+      allowExpired: true,
+      roster: requestRoster,
+      configFingerprint: artifactFingerprint(policy.config),
+      graceMs: policy.config.graceMs,
+      maxLeaseTtlMs: policy.config.maxLeaseTtlMs,
+      certificateTtlMs: policy.config.certificateTtlMs
+    })
+    const request = checked.artifact?.request
+    if (!checked.ok || checked.artifact.requestFingerprint !== fingerprint ||
+        value.expiresAt !== checked.artifact.expiresAt ||
+        leaseHighWater.get(leaseStreamKey(request)) < request.leaseSeq) {
+      throw new Error('bad persisted absence attestation')
+    }
+    issuedAbsence.set(fingerprint, { expiresAt: checked.artifact.expiresAt, attestation: checked.artifact })
+  }
+  record.issuedAbsence = issuedAbsence
+
+  const issuedRotation = mapFromEntries(item.issuedRotation, 'issuedRotation')
+  for (const [fingerprint, value] of issuedRotation) {
+    assertFingerprintKey(fingerprint, 'issued rotation')
+    assertExactFields(value, ['expiresAt', 'approval'], 'persisted issued rotation')
+    const policy = policyFromMaps(configHistory, catalogueHistory, value?.approval?.request?.configFingerprint)
+    const requestRoster = findRosterForContext(rosterHistory, value?.approval?.request, 'current')
+    if (!policy || !requestRoster) throw new Error('persisted rotation policy or roster missing')
+    const checked = verifyRotationApproval(value.approval, {
+      now: Math.max(value?.approval?.issuedAt || 0, 0),
+      allowExpired: true,
+      roster: requestRoster,
+      catalogue: policy.catalogue,
+      config: policy.config
+    })
+    if (!checked.ok || checked.artifact.requestFingerprint !== fingerprint || value.expiresAt !== checked.artifact.expiresAt) {
+      throw new Error('bad persisted rotation approval')
+    }
+    issuedRotation.set(fingerprint, { expiresAt: checked.artifact.expiresAt, approval: checked.artifact })
+  }
+  record.issuedRotation = issuedRotation
+
+  const replayGuard = new RelayAbsenceReplayGuard(item.replayGuard, { maxEntries: RELAY_ABSENCE_MAX_REPLAY_ENTRIES })
+  const replayEntries = new Map(replayGuard.snapshot().used)
+  const certificates = mapFromEntries(item.certificates, 'certificates')
+  const certificateContexts = new Set()
+  for (const [fingerprint, value] of certificates) {
+    assertFingerprintKey(fingerprint, 'absence certificate')
+    const policy = policyFromMaps(configHistory, catalogueHistory, value?.request?.configFingerprint)
+    const requestRoster = findRosterForContext(rosterHistory, value?.request)
+    if (!policy || !requestRoster) throw new Error('persisted certificate policy or roster missing')
+    const checked = verifyAbsenceCertificate(value, {
+      now: Math.max(
+        value?.request?.issuedAt || 0,
+        ...(Array.isArray(value?.attestations) ? value.attestations.map(item => item?.issuedAt || 0) : [0])
+      ),
+      allowExpired: true,
+      roster: requestRoster,
+      catalogue: policy.catalogue,
+      config: policy.config
+    })
+    if (!checked.ok) throw new Error('bad persisted absence certificate: ' + checked.reason)
+    if (checked.fingerprint !== fingerprint) throw new Error('bad persisted absence certificate key')
+    const contextFingerprint = absenceContextFingerprint(checked.certificate.request)
+    if (replayEntries.get(contextFingerprint) !== checked.certificate.request.expiresAt) {
+      throw new Error('bad persisted absence certificate replay relation')
+    }
+    certificateContexts.add(contextFingerprint)
+    certificates.set(fingerprint, checked.certificate)
+  }
+  if (replayEntries.size !== certificateContexts.size ||
+      [...replayEntries.keys()].some(fingerprint => !certificateContexts.has(fingerprint))) {
+    throw new Error('bad persisted replay guard terminal relation')
+  }
+  record.certificates = certificates
+  record.replayGuard = replayGuard
+
+  const transitionLocks = mapFromEntries(item.transitionLocks, 'transitionLocks')
+  for (const [tupleKey, lock] of transitionLocks) {
+    validateTransitionLock(tupleKey, lock)
+    validateTransitionLockSemantics(lock, record, rosterHistory)
+  }
+  for (const [fingerprint, certificate] of rotations) {
+    const lock = transitionLocks.get(relayRotationTupleKey(certificate.request))
+    if (!lock || lock.certificateFingerprint !== fingerprint) {
+      throw new Error('persisted rotation terminal lock missing')
+    }
+  }
+  record.transitionLocks = transitionLocks
+  return record
+}
+
+function validatePersistedRoster (value, tableKey, catalogue) {
+  if (!catalogue) throw new Error('persisted roster catalogue missing')
+  const roster = relayRosterTuple(value)
+  if (roster.tableKey !== tableKey) throw new Error('bad persisted roster table')
+  const entries = roster.relayIds.map(relayId => catalogue.relays.find(relay => relay.relayId === relayId))
+  if (entries.some(entry => !entry) || new Set(entries.map(entry => entry.operatorId)).size !== 3 ||
+      new Set(entries.map(entry => entry.failureDomainId)).size !== 3) {
+    throw new Error('bad persisted roster independence')
+  }
+  if (computeActiveRelayRosterHash(tableKey, roster.relayIds, catalogue) !== roster.activeRelayRosterHash) {
+    throw new Error('bad persisted roster hash')
+  }
+  return roster
+}
+
+function policyFromMaps (configHistory, catalogueHistory, fingerprint) {
+  if (typeof fingerprint !== 'string' || !/^[0-9a-f]{64}$/.test(fingerprint)) return null
+  const config = configHistory.get(fingerprint)
+  const catalogue = config ? catalogueHistory.get(config.catalogueHash) : null
+  return config && catalogue ? { config, catalogue } : null
+}
+
+function findRosterForContext (rosters, value, prefix) {
+  if (!value) return null
+  const field = name => prefix === 'current' ? (prefix + name) : name.charAt(0).toLowerCase() + name.slice(1)
+  const tableKey = value.tableKey
+  const relayRosterSeq = value[field('RelayRosterSeq')]
+  const activeRelayRosterHash = value[field('ActiveRelayRosterHash')]
+  const relayEpoch = value[field('RelayEpoch')]
+  return rosters.find(roster => roster.tableKey === tableKey && roster.relayRosterSeq === relayRosterSeq &&
+    roster.activeRelayRosterHash === activeRelayRosterHash && roster.relayEpoch === relayEpoch) || null
+}
+
+function validateTransitionLockSemantics (lock, record, rosterHistory) {
+  const certificate = lock.certificateFingerprint == null ? null : record.rotations.get(lock.certificateFingerprint)
+  if (lock.certificateFingerprint != null && !certificate) throw new Error('persisted transition certificate missing')
+  if (certificate && (relayRotationTupleKey(certificate.request) !== lock.tupleKey ||
+      relayRotationSuccessorFingerprint(certificate.request) !== lock.successorFingerprint)) {
+    throw new Error('persisted transition certificate mismatch')
+  }
+  if (lock.request == null) return
+  const policy = policyForFingerprint(record, lock.request.configFingerprint)
+  const requestRoster = findRosterForContext(rosterHistory, lock.request, 'current')
+  if (!policy || !requestRoster) throw new Error('persisted transition policy or roster missing')
+  const requestCheck = verifyRotationRequest(lock.request, {
+    now: Math.max(lock.request.issuedAt || 0, 0),
+    allowExpired: true,
+    roster: requestRoster,
+    catalogue: policy.catalogue,
+    config: policy.config
+  })
+  if (!requestCheck.ok || artifactFingerprint(requestCheck.request) !== lock.requestFingerprint) {
+    throw new Error('bad persisted transition request')
+  }
+  if (lock.approval != null) {
+    const approvalCheck = verifyRotationApproval(lock.approval, {
+      now: Math.max(lock.approval.issuedAt || 0, 0),
+      allowExpired: true,
+      roster: requestRoster,
+      catalogue: policy.catalogue,
+      config: policy.config
+    })
+    if (!approvalCheck.ok || approvalCheck.artifact.requestFingerprint !== lock.requestFingerprint) {
+      throw new Error('bad persisted transition approval')
+    }
+  }
+  if (certificate && artifactFingerprint(certificate.request) !== lock.requestFingerprint) {
+    throw new Error('persisted transition terminal fact mismatch')
+  }
+}
+
+function assertFingerprintKey (value, name) {
+  if (typeof value !== 'string' || !/^[0-9a-f]{64}$/.test(value)) throw new Error('bad persisted ' + name + ' key')
+}
+
+function safeArtifactFingerprint (value) {
+  try { return artifactFingerprint(value) } catch { return '' }
 }
 
 function leaseStreamKey (value) {
@@ -1127,7 +1475,7 @@ function normalizedOptionalKey (value) {
 }
 
 function leaseMatchesRequest (lease, request) {
-  for (const key of ['tableKey', 'handId', 'membershipEpoch', 'playerId', 'sessionId', 'leaseSeq', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'graceMs']) {
+  for (const key of ['tableKey', 'handId', 'membershipEpoch', 'playerId', 'sessionId', 'leaseSeq', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'configFingerprint', 'graceMs']) {
     if (lease[key] !== request[key]) return false
   }
   return lease.issuedAt === request.leaseIssuedAt && lease.expiresAt === request.leaseExpiresAt
@@ -1142,6 +1490,35 @@ function sameRoster (a, b) {
   return a.tableKey === b.tableKey && a.relayRosterSeq === b.relayRosterSeq &&
     a.activeRelayRosterHash === b.activeRelayRosterHash && a.relayEpoch === b.relayEpoch &&
     JSON.stringify(a.relayIds) === JSON.stringify(b.relayIds)
+}
+
+function policyForFingerprint (record, fingerprint) {
+  if (typeof fingerprint !== 'string' || !/^[0-9a-f]{64}$/i.test(fingerprint)) return null
+  const config = record.configHistory.get(fingerprint.toLowerCase())
+  if (!config) return null
+  const catalogue = record.catalogueHistory.get(config.catalogueHash)
+  return catalogue ? { config, catalogue } : null
+}
+
+function rosterForContext (record, value) {
+  if (!value) return null
+  const candidates = [record.roster]
+  for (const config of record.configHistory.values()) candidates.push(relayRosterTuple(config))
+  for (const certificate of record.rotations.values()) {
+    const request = certificate?.request
+    if (!request) continue
+    candidates.push(relayRosterTuple({
+      tableKey: request.tableKey,
+      relayRosterSeq: request.nextRelayRosterSeq,
+      activeRelayRosterHash: request.nextActiveRelayRosterHash,
+      relayEpoch: request.nextRelayEpoch,
+      relayIds: request.nextRelayIds
+    }))
+  }
+  return candidates.find(roster => roster && roster.tableKey === value.tableKey &&
+    roster.relayRosterSeq === value.relayRosterSeq &&
+    roster.activeRelayRosterHash === value.activeRelayRosterHash &&
+    roster.relayEpoch === value.relayEpoch) || null
 }
 
 function sameRotationContext (a, b) {
@@ -1191,6 +1568,8 @@ function assertPersistedTableBounds (item, authority) {
   }
   assertArrayLimit(item.leaseHighWater, authority.maxLeaseStreams, 'leaseHighWater')
   assertArrayLimit(item.leases, authority.maxLeaseStreams, 'leases')
+  assertArrayLimit(item.configHistory, RELAY_ABSENCE_MAX_POLICY_HISTORY, 'configHistory')
+  assertArrayLimit(item.catalogueHistory, RELAY_ABSENCE_MAX_POLICY_HISTORY, 'catalogueHistory')
   assertArrayLimit(item.relayHealth, RELAY_ABSENCE_MAX_CATALOGUE_RELAYS, 'relayHealth')
   assertArrayLimit(item.relayHealthEquivocations, RELAY_ABSENCE_MAX_CATALOGUE_RELAYS, 'relayHealthEquivocations')
   assertArrayLimit(item.removalEvidence, RELAY_ABSENCE_MAX_CATALOGUE_RELAYS, 'removalEvidence')
@@ -1273,10 +1652,6 @@ function mapFromEntries (entries, name) {
     map.set(entry[0], entry[1])
   }
   return map
-}
-
-function trimMap (map, max) {
-  while (map.size > max) map.delete(map.keys().next().value)
 }
 
 function requireKeyPair (keyPair) {
