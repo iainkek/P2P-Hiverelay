@@ -361,6 +361,10 @@ test('outer-signed poisoned table state is semantically rejected as one atomic s
   }
   for (const [name, poison] of [
     ['issued absence key', snapshot => { snapshot.tables[0].issuedAbsence[0][0] = '06'.repeat(32) }],
+    ['seq-zero issued absence without a backing lease stream', snapshot => {
+      snapshot.tables[0].leases = []
+      snapshot.tables[0].leaseHighWater = []
+    }],
     ['relay health key', snapshot => { snapshot.tables[0].relayHealth[0][0] = '0b'.repeat(32) }]
   ]) {
     const snapshot = clone(absenceBase)
@@ -387,6 +391,19 @@ test('outer-signed poisoned table state is semantically rejected as one atomic s
   t.is(scalarAuthority.generation, 0, 'scalar poison cannot partially assign the generation')
   t.is(scalarAuthority.tables.size, 0, 'scalar poison cannot partially assign tables')
   await stopAll(f)
+})
+
+test('falsy persisted JSON is corrupt state, not an empty store', async t => {
+  const relay = keyPair(97)
+  for (const persisted of [0, false, '']) {
+    const persistence = createMemoryRelayAbsencePersistence(persisted)
+    const authority = new RelayAbsenceAuthority({ keyPair: relay, persistence })
+    await t.exception(authority.start(), /state must be an object/, `${JSON.stringify(persisted)} fails startup`)
+    t.is(persistence.snapshot(), persisted, 'startup does not overwrite corrupt falsy state')
+    t.absent(authority.started, 'service remains stopped')
+    t.is(authority.bootEpoch, 0, 'boot epoch is not partially advanced')
+    t.is(authority.tables.size, 0, 'no state is partially published')
+  }
 })
 
 test('relay absence: one signer, duplicates, mixed contexts, substitutions, expiry, and early issuance are rejected', async t => {
@@ -705,6 +722,108 @@ test('policy history survives config refresh and restart for delayed certificate
   const peerApply = await f.authorities[peerIndex].applyRotation({ certificate: rotationCertificate })
   t.ok(peerApply.ok, 'a peer applies the same terminal rotation')
   t.alike(delayedApply.roster, peerApply.roster, 'refreshed/restarted and unrefreshed peers converge exactly')
+  await stopAll(f)
+})
+
+test('delayed historical rotation retains its exact roster catalogue across a newer catalogue and restart', async t => {
+  const f = await fixture({ authorityCount: 4 })
+  const prepared = await prepareRotation(f, 'd3'.repeat(32))
+  const approvals = []
+  for (const authority of f.authorities) {
+    if (!f.roster.relayIds.includes(authority.relayId) || authority.relayId === prepared.request.removeRelayId) continue
+    approvals.push((await authority.approveRotation({ request: prepared.request })).approval)
+  }
+  const certificate = createRotationCertificate(
+    prepared.request,
+    prepared.removedHealth,
+    prepared.replacementHealth,
+    approvals,
+    { now: f.clock.now, roster: f.roster, catalogue: f.catalogue, config: f.config, relayHealth: prepared.health }
+  )
+  const unrelatedStandby = keyPair(98)
+  const newerCatalogue = createSignedRelayCatalogue({
+    catalogueSeq: f.catalogue.catalogueSeq + 1,
+    relays: [
+      ...f.catalogue.relays.filter(relay => relay.relayId !== prepared.request.replacementRelayId),
+      {
+        relayId: keyHex(unrelatedStandby),
+        operatorId: 'operator-new',
+        failureDomainId: 'domain-new',
+        rotationPriority: 1
+      }
+    ],
+    issuedAt: f.clock.now,
+    expiresAt: f.config.expiresAt,
+    nonce: 'd4'.repeat(32)
+  }, f.table, { now: f.clock.now })
+  const newerConfig = createSignedAbsenceConfig({
+    configSeq: f.config.configSeq + 1,
+    relayIds: f.roster.relayIds,
+    issuedAt: f.clock.now,
+    expiresAt: f.config.expiresAt,
+    nonce: 'd5'.repeat(32)
+  }, f.table, newerCatalogue, { now: f.clock.now })
+  const laggingIndex = f.authorities.findIndex(authority =>
+    authority.relayId !== prepared.request.removeRelayId && authority.relayId !== prepared.request.replacementRelayId)
+  let lagging = f.authorities[laggingIndex]
+  t.ok((await lagging.configure({ config: newerConfig, catalogue: newerCatalogue })).ok, 'newest policy removes the future successor standby')
+  t.absent(newerCatalogue.relays.some(relay => relay.relayId === prepared.request.replacementRelayId), 'newest catalogue really excludes the successor')
+
+  f.clock.now = prepared.request.expiresAt + 1
+  const applied = await lagging.applyRotation({ certificate })
+  t.ok(applied.ok, 'old terminal certificate still deterministically installs its successor')
+  const successorRoster = applied.roster
+  const successorStatements = []
+  for (const relayId of successorRoster.relayIds) {
+    const relayIndex = f.relayIds.indexOf(relayId)
+    if (relayIndex === laggingIndex) {
+      successorStatements.push((await lagging.createHealth({ tableKey: f.config.tableKey })).health)
+    } else {
+      successorStatements.push(createRelayHealth({
+        ...successorRoster,
+        relayId,
+        relayBootEpoch: f.authorities[relayIndex].bootEpoch,
+        healthy: true,
+        discoveryCapable: true,
+        issuedAt: f.clock.now,
+        expiresAt: f.clock.now + 30_000,
+        nonce: (70 + relayIndex).toString(16).padStart(2, '0').repeat(32)
+      }, f.relays[relayIndex], { now: f.clock.now }))
+    }
+  }
+  for (const statement of successorStatements) {
+    if (statement.relayId !== lagging.relayId) t.ok((await lagging.observeHealth({ health: statement })).ok)
+  }
+  t.ok((await lagging.rosterStatus({ tableKey: f.config.tableKey })).ok, 'health/status uses the exact historical catalogue lineage')
+  const unusableLiveLease = createLeaseFor({ ...f, roster: successorRoster }, laggingIndex, {
+    relayBootEpoch: lagging.bootEpoch,
+    nonce: 'd6'.repeat(32)
+  })
+  t.is(
+    (await lagging.acceptLease({ lease: unusableLiveLease })).reason,
+    'live-policy-roster-mismatch',
+    'live issuance never falls back from the newest policy to historical policy A'
+  )
+
+  await lagging.stop()
+  lagging = new RelayAbsenceAuthority({
+    keyPair: f.relays[laggingIndex],
+    persistence: f.persistences[laggingIndex],
+    now: () => f.clock.now,
+    healthProbe: healthyProbe,
+    tableMember: tableMemberFor(f)
+  })
+  await lagging.start()
+  f.authorities[laggingIndex] = lagging
+  t.alike(lagging.tables.get(f.config.tableKey).roster, successorRoster, 'restart hydrates the terminal roster against retained catalogue A')
+  t.ok((await lagging.rosterStatus({ tableKey: f.config.tableKey })).ok, 'persisted peer health remains usable after own-health restart pruning')
+  t.is(artifactFingerprint(lagging.tables.get(f.config.tableKey).config), artifactFingerprint(newerConfig), 'newest policy B remains the live policy')
+
+  const peerIndex = f.authorities.findIndex((authority, index) => index !== laggingIndex &&
+    authority.relayId !== prepared.request.removeRelayId)
+  const peerApply = await f.authorities[peerIndex].applyRotation({ certificate })
+  t.ok(peerApply.ok)
+  t.alike(peerApply.roster, successorRoster, 'refreshed and unrefreshed peers converge on the same terminal roster')
   await stopAll(f)
 })
 
@@ -1443,6 +1562,47 @@ test('lease streams and high-waters are bounded without evicting active contexts
   await stopAll(f)
 })
 
+test('expired issued absence entries free capacity atomically before a ninth issuance', async t => {
+  const f = await fixture({ authorityCount: 1 })
+  const leases = []
+  const requests = []
+  for (let index = 0; index < RELAY_ABSENCE_MAX_RETAINED + 1; index++) {
+    const lease = createLeaseFor(f, 0, {
+      sessionId: (160 + index).toString(16).padStart(2, '0').repeat(32),
+      expiresAt: f.clock.now + (index < RELAY_ABSENCE_MAX_RETAINED ? 1 : 10_000),
+      nonce: (180 + index).toString(16).padStart(2, '0').repeat(32)
+    })
+    leases.push(lease)
+    t.ok((await f.authorities[0].acceptLease({ lease })).ok)
+    requests.push(createAbsenceRequest(lease, {
+      now: f.clock.now,
+      roster: f.roster,
+      certificateTtlMs: f.config.certificateTtlMs,
+      nonce: (200 + index).toString(16).padStart(2, '0').repeat(32)
+    }))
+  }
+  f.clock.now = requests[0].issuedAtBoundary
+  for (const request of requests.slice(0, RELAY_ABSENCE_MAX_RETAINED)) {
+    t.ok((await f.authorities[0].issueAbsenceAttestation({ request })).ok)
+  }
+  const record = f.authorities[0].tables.get(f.config.tableKey)
+  t.is(record.issuedAbsence.size, RELAY_ABSENCE_MAX_RETAINED, 'all eight live entries occupy the exact cap')
+  f.clock.now = requests[RELAY_ABSENCE_MAX_RETAINED].issuedAtBoundary
+  t.is(
+    (await f.authorities[0].issueAbsenceAttestation({ request: requests[RELAY_ABSENCE_MAX_RETAINED] })).reason,
+    'issuance-capacity',
+    'a ninth issuance fails closed while all eight entries are live'
+  )
+  t.is(record.issuedAbsence.size, RELAY_ABSENCE_MAX_RETAINED, 'capacity rejection has no partial mutation')
+
+  f.clock.now = requests[0].expiresAt + 1
+  const ninth = await f.authorities[0].issueAbsenceAttestation({ request: requests[RELAY_ABSENCE_MAX_RETAINED] })
+  t.ok(ninth.ok, 'the valid ninth request succeeds after the prior eight expire')
+  t.is(record.issuedAbsence.size, 1, 'expired issuance facts are pruned only in the successful commit')
+  t.ok(record.issuedAbsence.has(ninth.requestFingerprint), 'the new live issuance is retained')
+  await stopAll(f)
+})
+
 test('signed policy history is bounded, durable, and fails closed without eviction', async t => {
   const f = await fixture({ authorityCount: 1 })
   let newest = f.config
@@ -1493,6 +1653,124 @@ test('signed policy history is bounded, durable, and fails closed without evicti
   await restarted.start()
   f.authorities[0] = restarted
   t.is(restarted.tables.get(f.config.tableKey).configHistory.size, RELAY_ABSENCE_MAX_POLICY_HISTORY, 'restart preserves the exact bound')
+  await stopAll(f)
+})
+
+test('catalogue refresh atomically prunes removed relay state at capacity and restart validates membership', async t => {
+  const f = await fixture({ authorityCount: 1 })
+  const extras = [keyPair(60), keyPair(61), keyPair(62), keyPair(63), keyPair(64)]
+  const initialRelays = [...f.relays, ...extras.slice(0, 4)]
+  const expandedCatalogue = createSignedRelayCatalogue({
+    catalogueSeq: 1,
+    relays: initialRelays.map((relay, index) => index < f.catalogue.relays.length
+      ? f.catalogue.relays[index]
+      : {
+          relayId: keyHex(relay),
+          operatorId: `expanded-operator-${index}`,
+          failureDomainId: `expanded-domain-${index}`,
+          rotationPriority: 200 - index
+        }),
+    issuedAt: f.clock.now,
+    expiresAt: f.config.expiresAt,
+    nonce: 'e4'.repeat(32)
+  }, f.table, { now: f.clock.now })
+  const expandedConfig = createSignedAbsenceConfig({
+    configSeq: 1,
+    relayIds: f.roster.relayIds,
+    issuedAt: f.clock.now,
+    expiresAt: f.config.expiresAt,
+    nonce: 'e5'.repeat(32)
+  }, f.table, expandedCatalogue, { now: f.clock.now })
+  t.ok((await f.authorities[0].configure({ config: expandedConfig, catalogue: expandedCatalogue })).ok)
+  f.config = expandedConfig
+  f.catalogue = expandedCatalogue
+  const own = await f.authorities[0].createHealth({ tableKey: f.config.tableKey })
+  t.ok(own.ok)
+  const healthByRelay = new Map([[own.health.relayId, own.health]])
+  for (let index = 1; index < initialRelays.length; index++) {
+    const health = createRelayHealth({
+      ...f.roster,
+      relayId: keyHex(initialRelays[index]),
+      relayBootEpoch: 1,
+      healthy: true,
+      discoveryCapable: true,
+      issuedAt: f.clock.now,
+      expiresAt: f.clock.now + 30_000,
+      nonce: (110 + index).toString(16).padStart(2, '0').repeat(32)
+    }, initialRelays[index], { now: f.clock.now })
+    healthByRelay.set(health.relayId, health)
+    t.ok((await f.authorities[0].observeHealth({ health })).ok)
+  }
+  const removedRelayId = expandedCatalogue.relays[7].relayId
+  const replacement = extras[4]
+  const replacementRelayId = keyHex(replacement)
+  const replacementCatalogue = createSignedRelayCatalogue({
+    catalogueSeq: 2,
+    relays: [
+      ...expandedCatalogue.relays.slice(0, 7),
+      {
+        relayId: replacementRelayId,
+        operatorId: 'expanded-operator-8',
+        failureDomainId: 'expanded-domain-8',
+        rotationPriority: 1
+      }
+    ],
+    issuedAt: f.clock.now,
+    expiresAt: f.config.expiresAt,
+    nonce: 'e6'.repeat(32)
+  }, f.table, { now: f.clock.now })
+  const replacementConfig = createSignedAbsenceConfig({
+    configSeq: 2,
+    relayIds: f.roster.relayIds,
+    issuedAt: f.clock.now,
+    expiresAt: f.config.expiresAt,
+    nonce: 'e7'.repeat(32)
+  }, f.table, replacementCatalogue, { now: f.clock.now })
+  t.ok((await f.authorities[0].configure({ config: replacementConfig, catalogue: replacementCatalogue })).ok)
+  f.config = replacementConfig
+  f.catalogue = replacementCatalogue
+  const record = f.authorities[0].tables.get(f.config.tableKey)
+  t.is(record.relayHealth.size, RELAY_ABSENCE_MAX_CATALOGUE_RELAYS - 1, 'refresh prunes the removed relay before persistence')
+  t.absent(record.relayHealth.has(removedRelayId))
+
+  const afterRefresh = f.persistences[0].snapshot()
+  afterRefresh.tables[0].relayHealth.push([removedRelayId, healthByRelay.get(removedRelayId)])
+  afterRefresh.tables[0].relayHealth.sort((a, b) => a[0].localeCompare(b[0]))
+  resignState(afterRefresh, f.relays[0])
+  const poisoned = new RelayAbsenceAuthority({
+    keyPair: f.relays[0],
+    persistence: createMemoryRelayAbsencePersistence(afterRefresh),
+    now: () => f.clock.now
+  })
+  await t.exception(poisoned.start(), /bad persisted relay health/, 'signed stale health outside the current catalogue rejects atomically')
+  t.is(poisoned.tables.size, 0)
+
+  const replacementHealth = createRelayHealth({
+    ...f.roster,
+    relayId: replacementRelayId,
+    relayBootEpoch: 1,
+    healthy: true,
+    discoveryCapable: true,
+    issuedAt: f.clock.now,
+    expiresAt: f.clock.now + 30_000,
+    nonce: 'e8'.repeat(32)
+  }, replacement, { now: f.clock.now })
+  t.ok((await f.authorities[0].observeHealth({ health: replacementHealth })).ok, 'replacement occupies the atomically freed slot')
+  t.is(record.relayHealth.size, RELAY_ABSENCE_MAX_CATALOGUE_RELAYS)
+
+  await f.authorities[0].stop()
+  const restarted = new RelayAbsenceAuthority({
+    keyPair: f.relays[0],
+    persistence: f.persistences[0],
+    now: () => f.clock.now,
+    healthProbe: healthyProbe,
+    tableMember: tableMemberFor(f)
+  })
+  await restarted.start()
+  f.authorities[0] = restarted
+  const restartedHealth = restarted.tables.get(f.config.tableKey).relayHealth
+  t.absent(restartedHealth.has(removedRelayId), 'removed health cannot return after restart')
+  t.ok(restartedHealth.has(replacementRelayId), 'replacement health survives restart')
   await stopAll(f)
 })
 
