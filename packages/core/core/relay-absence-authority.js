@@ -242,6 +242,11 @@ export class RelayAbsenceAuthority {
     const now = this._time(args.now)
     const record = this._activeTable(args.tableKey, now)
     if (!record.ok) return record
+    const activeCatalogue = catalogueForRoster(record.record)
+    if (!activeCatalogue) return diagnostic('relay-health', 'catalogue', 'unknown-roster-history', { paused: true })
+    if (!activeCatalogue.relays.some(relay => relay.relayId === this.relayId)) {
+      return diagnostic('relay-health', 'catalogue', 'unknown-relay', { paused: true })
+    }
     const probe = await this._probeHealth()
     if (!probe || typeof probe.healthy !== 'boolean' || typeof probe.discoveryCapable !== 'boolean') {
       return diagnostic('relay-health', 'probe', 'internal-probe-invalid', { paused: true })
@@ -614,14 +619,15 @@ export class RelayAbsenceAuthority {
       return diagnostic('relay-roster', 'replacement-health', 'replacement-unhealthy', { paused: true })
     }
     const requestFingerprint = artifactFingerprint(request)
-    if (record.issuedRotation.has(requestFingerprint) &&
+    const liveIssued = liveRetainedEntries(record.issuedRotation, now)
+    if (liveIssued.has(requestFingerprint) &&
         existingLock?.requestFingerprint !== requestFingerprint) {
       return diagnostic('relay-roster', 'rotation-approval', 'request-replay', {
         certificateFingerprint: requestFingerprint,
         paused: true
       })
     }
-    for (const item of record.issuedRotation.values()) {
+    for (const item of liveIssued.values()) {
       if (existingLock && lockedSuccessorMatches(item.approval.request, existingLock)) continue
       if (sameRotationContext(item.approval.request, request)) {
         return diagnostic('relay-roster', 'rotation-approval', 'rotation-context-replay', {
@@ -630,7 +636,7 @@ export class RelayAbsenceAuthority {
         })
       }
     }
-    if (!record.issuedRotation.has(requestFingerprint) && record.issuedRotation.size >= this.maxRetained) {
+    if (!liveIssued.has(requestFingerprint) && liveIssued.size >= this.maxRetained) {
       return diagnostic('relay-roster', 'capacity', 'issuance-capacity', { paused: true })
     }
     let approval
@@ -651,6 +657,7 @@ export class RelayAbsenceAuthority {
       return diagnostic('relay-roster', 'rotation-approval', reason(err), { paused: true })
     }
     const before = this._stateData()
+    pruneExpiredEntries(record.issuedRotation, now)
     record.issuedRotation.set(requestFingerprint, { expiresAt: request.expiresAt, approval })
     record.transitionLocks.set(tupleKey, {
       tupleKey,

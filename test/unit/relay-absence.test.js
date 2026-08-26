@@ -827,6 +827,84 @@ test('delayed historical rotation retains its exact roster catalogue across a ne
   await stopAll(f)
 })
 
+test('health issuance rejects unlisted relays before probing and remains restart-safe across catalogue removal', async t => {
+  const f = await fixture({ authorityCount: 4 })
+  const unlistedRelay = keyPair(99)
+  const unlistedPersistence = createMemoryRelayAbsencePersistence()
+  let unlistedProbes = 0
+  let unlisted = new RelayAbsenceAuthority({
+    keyPair: unlistedRelay,
+    persistence: unlistedPersistence,
+    now: () => f.clock.now,
+    healthProbe: () => {
+      unlistedProbes++
+      return healthyProbe()
+    }
+  })
+  await unlisted.start()
+  t.ok((await unlisted.configure({ config: f.config, catalogue: f.catalogue })).ok)
+  const unlistedBefore = unlistedPersistence.snapshot()
+  const unlistedHealth = await unlisted.createHealth({ tableKey: f.config.tableKey })
+  t.is(unlistedHealth.reason, 'unknown-relay', 'an authority outside the active catalogue cannot sign table health')
+  t.is(unlistedProbes, 0, 'catalogue membership is checked before invoking the runtime probe')
+  t.absent(unlisted.tables.get(f.config.tableKey).relayHealth.has(unlisted.relayId), 'rejection does not publish unlisted health in memory')
+  t.alike(unlistedPersistence.snapshot(), unlistedBefore, 'rejection does not advance or rewrite durable state')
+  await unlisted.stop()
+  unlisted = new RelayAbsenceAuthority({
+    keyPair: unlistedRelay,
+    persistence: unlistedPersistence,
+    now: () => f.clock.now,
+    healthProbe: healthyProbe
+  })
+  await unlisted.start()
+  t.ok(unlisted.started, 'rejected initial self-health leaves a snapshot that hydrates on restart')
+  await unlisted.stop()
+
+  const removedIndex = 3
+  const removed = f.authorities[removedIndex]
+  t.ok((await removed.createHealth({ tableKey: f.config.tableKey })).ok, 'approved standby initially publishes health')
+  const replacementCatalogue = createSignedRelayCatalogue({
+    catalogueSeq: f.catalogue.catalogueSeq + 1,
+    relays: f.catalogue.relays.filter(relay => relay.relayId !== removed.relayId),
+    issuedAt: f.clock.now,
+    expiresAt: f.config.expiresAt,
+    nonce: 'd7'.repeat(32)
+  }, f.table, { now: f.clock.now })
+  const replacementConfig = createSignedAbsenceConfig({
+    configSeq: f.config.configSeq + 1,
+    relayIds: f.roster.relayIds,
+    issuedAt: f.clock.now,
+    expiresAt: f.config.expiresAt,
+    nonce: 'd8'.repeat(32)
+  }, f.table, replacementCatalogue, { now: f.clock.now })
+  t.ok((await removed.configure({ config: replacementConfig, catalogue: replacementCatalogue })).ok)
+  t.absent(removed.tables.get(f.config.tableKey).relayHealth.has(removed.relayId), 'catalogue refresh prunes the removed standby self-health')
+  const removedBefore = f.persistences[removedIndex].snapshot()
+  let removedProbes = 0
+  removed.healthProbe = () => {
+    removedProbes++
+    return healthyProbe()
+  }
+  const removedHealth = await removed.createHealth({ tableKey: f.config.tableKey })
+  t.is(removedHealth.reason, 'unknown-relay', 'a removed standby cannot reinsert self-health after refresh')
+  t.is(removedProbes, 0, 'removed membership is rejected before probing')
+  t.absent(removed.tables.get(f.config.tableKey).relayHealth.has(removed.relayId), 'refresh rejection leaves the pruned in-memory state unchanged')
+  t.alike(f.persistences[removedIndex].snapshot(), removedBefore, 'refresh rejection leaves the pruned snapshot unchanged')
+
+  await removed.stop()
+  const restarted = new RelayAbsenceAuthority({
+    keyPair: f.relays[removedIndex],
+    persistence: f.persistences[removedIndex],
+    now: () => f.clock.now,
+    healthProbe: healthyProbe,
+    tableMember: tableMemberFor(f)
+  })
+  await restarted.start()
+  f.authorities[removedIndex] = restarted
+  t.absent(restarted.tables.get(f.config.tableKey).relayHealth.has(restarted.relayId), 'removed self-health cannot poison restart hydration')
+  await stopAll(f)
+})
+
 test('relay rotation: unapproved, same-operator, same-domain, removed-signer, and sub-quorum paths fail closed', async t => {
   const f = await fixture({ authorityCount: 4 })
   const { health, removedHealth, replacementHealth, request } = await prepareRotation(f, '61'.repeat(32))
@@ -1098,6 +1176,123 @@ test('relay rotation: durable successor lock renews only same-successor current 
   )
   const durable = persistence.snapshot().tables[0].transitionLocks[0][1]
   t.is(durable.requestFingerprint, artifactFingerprint(freshRequest), 'delayed delivery cannot roll the durable request backward')
+  await stopAll(f)
+})
+
+test('expired locked-successor approval renews atomically at a one-entry cap across save failure and restart', async t => {
+  const f = await fixture({ authorityCount: 4, maxRetained: 1 })
+  const prepared = await prepareRotation(f, 'c0'.repeat(32))
+  const survivorIndex = f.relayIds.findIndex(relayId =>
+    f.roster.relayIds.includes(relayId) && relayId !== prepared.request.removeRelayId
+  )
+  let authority = f.authorities[survivorIndex]
+  const firstRequest = createRotationRequest({
+    roster: f.roster,
+    catalogue: f.catalogue,
+    config: f.config,
+    relayHealth: prepared.health,
+    expiresAt: f.clock.now + 1,
+    nonce: 'c1'.repeat(32)
+  }, { now: f.clock.now })
+  const first = await authority.approveRotation({ request: firstRequest })
+  t.ok(first.ok, 'the first locked-successor approval occupies the exact cap')
+  const durable = f.persistences[survivorIndex]
+  const liveSnapshot = durable.snapshot()
+  const liveConflict = createRotationRequest({
+    roster: f.roster,
+    catalogue: f.catalogue,
+    config: f.config,
+    relayHealth: prepared.health,
+    expiresAt: f.clock.now + 1,
+    nonce: 'c2'.repeat(32)
+  }, { now: f.clock.now })
+  t.is((await authority.approveRotation({ request: liveConflict })).reason, 'active-request-conflict', 'a live approval cannot be replaced at capacity')
+  t.alike(durable.snapshot(), liveSnapshot, 'live-cap rejection has no durable mutation')
+
+  f.clock.now += 2
+  const renewal = createRotationRequest({
+    roster: f.roster,
+    catalogue: f.catalogue,
+    config: f.config,
+    relayHealth: prepared.health,
+    expiresAt: f.clock.now + 1,
+    nonce: 'c3'.repeat(32)
+  }, { now: f.clock.now })
+  const issuedBefore = clone([...authority.tables.get(f.config.tableKey).issuedRotation])
+  const lockBefore = clone([...authority.tables.get(f.config.tableKey).transitionLocks])
+  const durableBefore = durable.snapshot()
+  let failNext = true
+  authority.persistence = {
+    load: () => durable.load(),
+    async save (snapshot) {
+      if (failNext) {
+        failNext = false
+        throw new Error('injected renewal persistence failure')
+      }
+      await durable.save(snapshot)
+    }
+  }
+  const failed = await authority.approveRotation({ request: renewal })
+  t.is(failed.reason, 'persistence-failed', 'renewal fails closed when its atomic save fails')
+  t.absent(authority.started, 'ambiguous save failure stops the authority')
+  t.alike([...authority.tables.get(f.config.tableKey).issuedRotation], issuedBefore, 'failed save restores the exact expired issuance map')
+  t.alike([...authority.tables.get(f.config.tableKey).transitionLocks], lockBefore, 'failed save restores the exact prior lock material')
+  t.alike(durable.snapshot(), durableBefore, 'failed save does not prune or replace durable issuance state')
+
+  authority = new RelayAbsenceAuthority({
+    keyPair: f.relays[survivorIndex],
+    persistence: durable,
+    maxRetained: 1,
+    now: () => f.clock.now,
+    healthProbe: healthyProbe,
+    tableMember: tableMemberFor(f)
+  })
+  await authority.start()
+  f.authorities[survivorIndex] = authority
+  t.is(authority.tables.get(f.config.tableKey).issuedRotation.size, 1, 'restart retains the expired issuance until a valid replacement commits')
+  const renewed = await authority.approveRotation({ request: renewal })
+  t.ok(renewed.ok, 'the exact locked successor renews after expiry at the configured cap')
+  const issuedAfter = authority.tables.get(f.config.tableKey).issuedRotation
+  t.is(issuedAfter.size, 1, 'successful commit atomically replaces the expired approval')
+  t.absent(issuedAfter.has(artifactFingerprint(firstRequest)), 'expired approval is pruned only by the successful renewal')
+  t.ok(issuedAfter.has(artifactFingerprint(renewal)), 'renewed approval occupies the retained slot')
+  await stopAll(f)
+})
+
+test('default approval cap renews the eighth locked successor after only that approval expires', async t => {
+  const f = await fixture({ authorityCount: 4, rotationGraceMs: 1 })
+  const anchor = f.authorities[0]
+  for (let cycle = 0; cycle < RELAY_ABSENCE_MAX_RETAINED - 1; cycle++) {
+    const removeRelayId = f.roster.relayIds.find(relayId => relayId !== anchor.relayId)
+    const prepared = await prepareFastRotation(f, removeRelayId, 130 + cycle * 5, 30_000)
+    await activatePreparedRotation(f, prepared)
+  }
+  const record = anchor.tables.get(f.config.tableKey)
+  t.is(record.issuedRotation.size, RELAY_ABSENCE_MAX_RETAINED - 1, 'seven still-live historical approvals occupy seven default slots')
+  t.is(record.transitionLocks.size, RELAY_ABSENCE_MAX_RETAINED - 1, 'seven terminal locks retain deterministic history')
+
+  const removeRelayId = f.roster.relayIds.find(relayId => relayId !== anchor.relayId)
+  const eighth = await prepareFastRotation(f, removeRelayId, 200, 1)
+  const firstEighth = await anchor.approveRotation({ request: eighth.request })
+  t.ok(firstEighth.ok, 'short-lived eighth approval fills the default issuance cap')
+  t.is(record.issuedRotation.size, RELAY_ABSENCE_MAX_RETAINED)
+  t.is(record.transitionLocks.size, RELAY_ABSENCE_MAX_RETAINED)
+
+  f.clock.now += 2
+  const renewal = createRotationRequest({
+    roster: f.roster,
+    catalogue: f.catalogue,
+    config: f.config,
+    relayHealth: eighth.health,
+    expiresAt: f.clock.now + 1,
+    nonce: 'ef'.repeat(32)
+  }, { now: f.clock.now })
+  const renewed = await anchor.approveRotation({ request: renewal })
+  t.ok(renewed.ok, 'seven live facts plus one expired fact leave one slot for the exact successor renewal')
+  t.is(record.issuedRotation.size, RELAY_ABSENCE_MAX_RETAINED, 'successful renewal prunes only the expired eighth approval')
+  t.absent(record.issuedRotation.has(artifactFingerprint(eighth.request)))
+  t.ok(record.issuedRotation.has(artifactFingerprint(renewal)))
+  t.is(record.transitionLocks.size, RELAY_ABSENCE_MAX_RETAINED, 'renewal updates rather than allocating the terminal lock')
   await stopAll(f)
 })
 
@@ -2426,6 +2621,7 @@ async function fixture (opts = {}) {
   }, table, { now: clock.now })
   const config = createSignedAbsenceConfig({
     relayIds: relayIds.slice(0, 3),
+    rotationGraceMs: opts.rotationGraceMs,
     issuedAt: clock.now,
     expiresAt: clock.now + 6 * 60 * 60 * 1000,
     nonce: '11'.repeat(32)
@@ -2444,7 +2640,8 @@ async function fixture (opts = {}) {
       now: () => clock.now,
       healthProbe: healthyProbe,
       tableMember: (_tableKey, playerId) => playerId === keyHex(player),
-      maxLeaseStreams: opts.maxLeaseStreams
+      maxLeaseStreams: opts.maxLeaseStreams,
+      maxRetained: opts.maxRetained
     })
     await authority.start()
     const configured = await authority.configure({ config, catalogue })
@@ -2496,6 +2693,36 @@ async function prepareRotation (f, nonce) {
   }, { now: f.clock.now })
   const replacementHealth = health.find(item => item.relayId === request.replacementRelayId)
   return { health, removedHealth, replacementHealth, request }
+}
+
+async function prepareFastRotation (f, removeRelayId, nonceByte, requestTtlMs) {
+  const removeIndex = f.relayIds.indexOf(removeRelayId)
+  if (removeIndex === -1) throw new Error('fixture removal relay is unknown')
+  const health = f.relays.map((_, index) => makeHealth(f, index, {
+    expiresAt: f.clock.now + (index === removeIndex ? 1 : 30_000),
+    nonce: (nonceByte + index).toString(16).padStart(2, '0').repeat(32)
+  }))
+  for (const authority of f.authorities) {
+    for (const statement of health) {
+      const observed = await authority.observeHealth({ health: statement })
+      if (!observed.ok) throw new Error('fixture observe failed: ' + observed.reason)
+    }
+  }
+  f.clock.now += 2
+  const request = createRotationRequest({
+    roster: f.roster,
+    catalogue: f.catalogue,
+    config: f.config,
+    relayHealth: health,
+    expiresAt: f.clock.now + requestTtlMs,
+    nonce: (nonceByte + 4).toString(16).padStart(2, '0').repeat(32)
+  }, { now: f.clock.now })
+  return {
+    health,
+    removedHealth: health.find(item => item.relayId === removeRelayId),
+    replacementHealth: health.find(item => item.relayId === request.replacementRelayId),
+    request
+  }
 }
 
 async function activatePreparedRotation (f, prepared) {
