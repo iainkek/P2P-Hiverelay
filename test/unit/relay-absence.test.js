@@ -181,18 +181,9 @@ test('relay absence: a newer lease blocks an old request and persisted restart r
 
 test('relay rotation: surviving 2-of-3 atomically activates an approved independent replacement and stale epoch material fails', async t => {
   const f = await fixture({ authorityCount: 4 })
-  const health = await refreshHealth(f, 4)
-  const removeRelayId = f.relayIds[2]
-  const replacementRelayId = f.relayIds[3]
-  const replacementHealth = health.find(item => item.relayId === replacementRelayId)
-  const request = createRotationRequest({
-    roster: f.roster,
-    catalogue: f.catalogue,
-    removeRelayId,
-    replacementRelayId,
-    replacementHealth,
-    nonce: '51'.repeat(32)
-  }, { now: f.clock.now })
+  const prepared = await prepareRotation(f, '51'.repeat(32))
+  const { health, removedHealth, replacementHealth, request } = prepared
+  const removeRelayId = request.removeRelayId
 
   const staleReplacementHealth = createRelayHealth({
     ...f.roster,
@@ -211,12 +202,15 @@ test('relay rotation: surviving 2-of-3 atomically activates an approved independ
   }, {
     now: f.clock.now,
     roster: f.roster,
-    catalogue: f.catalogue
+    catalogue: f.catalogue,
+    config: f.config,
+    relayHealth: health
   }))
-  const staleCertificate = createRotationCertificate(staleRequest, staleReplacementHealth, staleApprovals, {
+  const staleCertificate = createRotationCertificate(staleRequest, removedHealth, staleReplacementHealth, staleApprovals, {
     now: f.clock.now,
     roster: f.roster,
     catalogue: f.catalogue,
+    config: f.config,
     relayHealth: health
   })
   t.is(staleCertificate.reason, 'stale-roster-epoch', 'replacement health must bind the exact current roster tuple')
@@ -227,16 +221,18 @@ test('relay rotation: surviving 2-of-3 atomically activates an approved independ
     t.ok(out.ok)
     approvals.push(out.approval)
   }
-  const certificate = createRotationCertificate(request, replacementHealth, approvals.reverse(), {
+  const certificate = createRotationCertificate(request, removedHealth, replacementHealth, approvals.reverse(), {
     now: f.clock.now,
     roster: f.roster,
     catalogue: f.catalogue,
+    config: f.config,
     relayHealth: health
   })
   const verified = verifyRotationCertificate(certificate, {
     now: f.clock.now,
     roster: f.roster,
     catalogue: f.catalogue,
+    config: f.config,
     relayHealth: health
   })
   t.ok(verified.ok)
@@ -251,7 +247,7 @@ test('relay rotation: surviving 2-of-3 atomically activates an approved independ
     t.alike(applied.roster, verified.roster)
   }
   t.is((await f.authorities[0].acceptLease({ lease: staleLease })).reason, 'stale-roster-epoch')
-  t.is((await f.authorities[0].applyRotation({ certificate })).reason, 'stale-roster-epoch', 'old rotation cannot replay after epoch activation')
+  t.is((await f.authorities[0].applyRotation({ certificate })).idempotent, true, 'the locked successor is idempotent after activation')
 
   f.roster = verified.roster
   const activeAuthorities = f.authorities.filter(authority => f.roster.relayIds.includes(authority.relayId))
@@ -272,49 +268,47 @@ test('relay rotation: surviving 2-of-3 atomically activates an approved independ
 
 test('relay rotation: unapproved, same-operator, same-domain, removed-signer, and sub-quorum paths fail closed', async t => {
   const f = await fixture({ authorityCount: 4 })
-  const health = await refreshHealth(f, 4)
-  const replacementHealth = health.find(item => item.relayId === f.relayIds[3])
-  const request = createRotationRequest({
-    roster: f.roster,
-    catalogue: f.catalogue,
-    removeRelayId: f.relayIds[2],
-    replacementRelayId: f.relayIds[3],
-    replacementHealth,
-    nonce: '61'.repeat(32)
-  }, { now: f.clock.now })
+  const { health, removedHealth, replacementHealth, request } = await prepareRotation(f, '61'.repeat(32))
   const removed = f.authorities.find(authority => authority.relayId === request.removeRelayId)
-  t.is((await removed.approveRotation({ request, replacementHealth })).reason, 'not-surviving-relay')
+  t.is((await removed.approveRotation({ request })).reason, 'not-surviving-relay')
 
   const oneSurvivor = f.authorities.find(authority => authority.relayId !== request.removeRelayId && f.roster.relayIds.includes(authority.relayId))
-  const oneApproval = (await oneSurvivor.approveRotation({ request, replacementHealth })).approval
-  const underQuorum = createRotationCertificate(request, replacementHealth, [oneApproval], {
+  const oneApproval = (await oneSurvivor.approveRotation({ request })).approval
+  const otherSurvivor = f.authorities.find(authority => authority !== oneSurvivor && authority.relayId !== request.removeRelayId && f.roster.relayIds.includes(authority.relayId))
+  const removedIndex = f.relayIds.indexOf(request.removeRelayId)
+  const newerRemovedHealth = createRelayHealth({
+    ...f.roster,
+    relayBootEpoch: f.authorities[removedIndex].bootEpoch,
+    issuedAt: f.clock.now,
+    expiresAt: f.clock.now + 30_000,
+    nonce: '69'.repeat(32)
+  }, f.relays[removedIndex], { now: f.clock.now })
+  t.ok((await otherSurvivor.observeHealth({ health: newerRemovedHealth })).ok)
+  t.is((await otherSurvivor.approveRotation({ request })).reason, 'removed-health-not-authoritative', 'each survivor uses its own persisted latest removed-relay health')
+  const underQuorum = createRotationCertificate(request, removedHealth, replacementHealth, [oneApproval], {
     now: f.clock.now,
     roster: f.roster,
     catalogue: f.catalogue,
+    config: f.config,
     relayHealth: health
   })
   t.is(underQuorum.reason, 'relay-quorum-unavailable')
 
-  const outsider = keyPair(99)
-  const outsiderHealth = createRelayHealth({
-    ...f.roster,
-    relayId: keyHex(outsider),
-    relayBootEpoch: 1,
-    nonce: '62'.repeat(32)
-  }, outsider, { now: f.clock.now })
   t.exception(() => createRotationRequest({
     roster: f.roster,
     catalogue: f.catalogue,
+    config: f.config,
+    relayHealth: health,
     removeRelayId: f.relayIds[2],
-    replacementRelayId: keyHex(outsider),
-    replacementHealth: outsiderHealth
-  }, { now: f.clock.now }), /unknown relay|not approved/, 'unapproved replacement rejected')
+    replacementRelayId: f.relayIds[3]
+  }, { now: f.clock.now }), /caller-selected rotation/, 'callers cannot choose either side of a rotation')
 
   for (const duplicateField of ['operatorId', 'failureDomainId']) {
     const relays = f.relays.map((relay, index) => ({
       relayId: keyHex(relay),
       operatorId: duplicateField === 'operatorId' && index === 3 ? 'operator-2' : `operator-${index}`,
-      failureDomainId: duplicateField === 'failureDomainId' && index === 3 ? 'domain-2' : `domain-${index}`
+      failureDomainId: duplicateField === 'failureDomainId' && index === 3 ? 'domain-2' : `domain-${index}`,
+      rotationPriority: 100 - index
     }))
     const catalogue = createSignedRelayCatalogue({
       catalogueSeq: 1,
@@ -323,13 +317,19 @@ test('relay rotation: unapproved, same-operator, same-domain, removed-signer, an
       expiresAt: f.clock.now + 1_000_000,
       nonce: duplicateField === 'operatorId' ? '63'.repeat(32) : '64'.repeat(32)
     }, f.table, { now: f.clock.now })
+    const config = createSignedAbsenceConfig({
+      configSeq: 1,
+      relayIds: f.roster.relayIds,
+      issuedAt: f.clock.now,
+      expiresAt: f.clock.now + 1_000_000,
+      nonce: duplicateField === 'operatorId' ? '67'.repeat(32) : '68'.repeat(32)
+    }, f.table, catalogue, { now: f.clock.now })
     t.exception(() => createRotationRequest({
       roster: f.roster,
       catalogue,
-      removeRelayId: f.relayIds[2],
-      replacementRelayId: f.relayIds[3],
-      replacementHealth
-    }, { now: f.clock.now }), duplicateField === 'operatorId' ? /replacement operator matches/ : /replacement failure domain matches/)
+      config,
+      relayHealth: health
+    }, { now: f.clock.now }), /no deterministic approved replacement/)
   }
 
   const quorum = evaluateRelayQuorum({ roster: f.roster, relayHealth: [health[0]], catalogue: f.catalogue, now: f.clock.now })
@@ -339,6 +339,73 @@ test('relay rotation: unapproved, same-operator, same-domain, removed-signer, an
   const wrongTuple = evaluateRelayQuorum({ roster: wrongHash, relayHealth: health, catalogue: f.catalogue, now: f.clock.now })
   t.absent(wrongTuple.ok, 'quorum health cannot bless an unapproved roster hash')
   await stopAll(f)
+})
+
+test('relay authority: failed durable writes roll back, generations stay monotonic, and table state is bounded by lifecycle', async t => {
+  const clock = { now: START }
+  const relayKeys = [keyPair(70), keyPair(71), keyPair(72), keyPair(73)]
+  const tableA = keyPair(74)
+  const tableB = keyPair(75)
+  const buildTable = (table, nonce) => {
+    const catalogue = createSignedRelayCatalogue({
+      catalogueSeq: 0,
+      relays: relayKeys.map((relay, index) => ({
+        relayId: keyHex(relay),
+        operatorId: `bounded-operator-${index}`,
+        failureDomainId: `bounded-domain-${index}`,
+        rotationPriority: 100 - index
+      })),
+      issuedAt: clock.now,
+      expiresAt: clock.now + 1_000_000,
+      nonce
+    }, table, { now: clock.now })
+    const config = createSignedAbsenceConfig({
+      relayIds: relayKeys.slice(0, 3).map(keyHex),
+      issuedAt: clock.now,
+      expiresAt: clock.now + 1_000_000,
+      nonce: nonce === 'a1'.repeat(32) ? 'a2'.repeat(32) : 'b2'.repeat(32)
+    }, table, catalogue, { now: clock.now })
+    return { catalogue, config }
+  }
+  const firstTable = buildTable(tableA, 'a1'.repeat(32))
+  const secondTable = buildTable(tableB, 'b1'.repeat(32))
+  const backing = createMemoryRelayAbsencePersistence()
+  let failNext = false
+  const persistence = {
+    load: () => backing.load(),
+    async save (snapshot) {
+      if (failNext) {
+        failNext = false
+        throw new Error('simulated power loss')
+      }
+      await backing.save(snapshot)
+    }
+  }
+  const authority = new RelayAbsenceAuthority({
+    keyPair: relayKeys[0],
+    persistence,
+    maxTables: 1,
+    now: () => clock.now
+  })
+  await authority.start()
+  t.ok((await authority.configure(firstTable)).ok)
+  t.is((await authority.configure(secondTable)).reason, 'max-tables', 'configuration state is capped')
+
+  const beforeGeneration = authority.generation
+  failNext = true
+  const failedHealth = await authority.createHealth({ tableKey: firstTable.config.tableKey })
+  t.is(failedHealth.reason, 'persistence-failed')
+  t.is(authority.generation, beforeGeneration, 'a failed write cannot advance the durable generation')
+  t.is(authority.getCurrentHealth({ tableKey: firstTable.config.tableKey }).reason, 'current-health-unavailable', 'failed health mutation is rolled back')
+  t.ok((await authority.createHealth({ tableKey: firstTable.config.tableKey })).ok, 'the same mutation succeeds after storage recovers')
+  t.ok(authority.generation > beforeGeneration, 'successful durable mutation advances generation')
+
+  const active = new Set([firstTable.config.tableKey])
+  authority.bindTableLifecycle({ tableActive: tableKey => active.has(tableKey) })
+  active.clear()
+  t.is(authority.rosterStatus({ tableKey: firstTable.config.tableKey }).reason, 'poker-table-inactive')
+  await authority.stop()
+  t.is(backing.snapshot().tables.length, 0, 'stopped Poker table state is reaped before persistence')
 })
 
 test('relay absence diagnostics are intentionally redacted', async t => {
@@ -365,7 +432,8 @@ async function fixture (opts = {}) {
     relays: relays.map((relay, index) => ({
       relayId: keyHex(relay),
       operatorId: `operator-${index}`,
-      failureDomainId: `domain-${index}`
+      failureDomainId: `domain-${index}`,
+      rotationPriority: 100 - index
     })),
     issuedAt: clock.now,
     expiresAt: clock.now + 6 * 60 * 60 * 1000,
@@ -416,6 +484,26 @@ async function certifiedContext (f) {
   return { leases, request, attestations, health }
 }
 
+async function prepareRotation (f, nonce) {
+  const initial = await refreshHealth(f, 4)
+  const removedRelayId = f.relayIds[2]
+  const removedHealth = initial.find(item => item.relayId === removedRelayId)
+  f.clock.now += 31_000
+  await refreshSelectedHealth(f, [0, 1, 3])
+  f.clock.now += f.config.rotationGraceMs
+  const fresh = await refreshSelectedHealth(f, [0, 1, 3])
+  const health = [removedHealth, ...fresh]
+  const request = createRotationRequest({
+    roster: f.roster,
+    catalogue: f.catalogue,
+    config: f.config,
+    relayHealth: health,
+    nonce
+  }, { now: f.clock.now })
+  const replacementHealth = health.find(item => item.relayId === request.replacementRelayId)
+  return { health, removedHealth, replacementHealth, request }
+}
+
 function makeLeases (f, fields = {}) {
   return [0, 1, 2].map(index => createLeaseFor(f, index, fields))
 }
@@ -441,8 +529,13 @@ function createLeaseFor (f, index, fields = {}) {
 }
 
 async function refreshHealth (f, count = 3) {
+  return refreshSelectedHealth(f, f.authorities.slice(0, count).map((_, index) => index))
+}
+
+async function refreshSelectedHealth (f, indexes) {
   const health = []
-  for (const authority of f.authorities.slice(0, count)) {
+  for (const index of indexes) {
+    const authority = f.authorities[index]
     const made = await authority.createHealth({ tableKey: f.config.tableKey })
     if (!made.ok) throw new Error('fixture health failed: ' + made.reason)
     health.push(made.health)

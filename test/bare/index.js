@@ -84,7 +84,8 @@ test('bare: relay absence client verifier and restart-safe authority share the N
     relays: relays.map((relay, index) => ({
       relayId: bareKeyHex(relay),
       operatorId: 'bare-operator-' + index,
-      failureDomainId: 'bare-domain-' + index
+      failureDomainId: 'bare-domain-' + index,
+      rotationPriority: 100 - index
     })),
     issuedAt: now,
     expiresAt: now + 120_000,
@@ -120,6 +121,60 @@ test('bare: relay absence client verifier and restart-safe authority share the N
   t.ok(verifyLivenessLease(lease, { now }).ok, 'client verifier accepts the exact signed lease under Bare')
   t.ok((await authority.acceptLease({ lease })).ok, 'relay authority persists the same lease under Bare')
   await authority.stop()
+})
+
+test('bare: relay absence filesystem persistence syncs generations and invalidates self-health on restart', async (t) => {
+  const fs = await import('bare-fs/promises')
+  const os = await import('bare-os')
+  const path = await import('bare-path')
+  const {
+    createSignedAbsenceConfig,
+    createSignedRelayCatalogue
+  } = await import('p2p-hiverelay-client/relay-absence.js')
+  const { RelayAbsenceAuthority } = await import('p2p-hiverelay/core/relay-absence-authority.js')
+  const table = bareKeyPair(90)
+  const relays = [bareKeyPair(91), bareKeyPair(92), bareKeyPair(93), bareKeyPair(94)]
+  const now = Date.now()
+  const root = path.join(os.cwd(), `.relay-absence-bare-${now}-${Math.floor(Math.random() * 1e9)}`)
+  const persistencePath = path.join(root, 'state.json')
+  await fs.mkdir(root, { recursive: true })
+  try {
+    const catalogue = createSignedRelayCatalogue({
+      catalogueSeq: 0,
+      relays: relays.map((relay, index) => ({
+        relayId: bareKeyHex(relay),
+        operatorId: 'bare-fs-operator-' + index,
+        failureDomainId: 'bare-fs-domain-' + index,
+        rotationPriority: 100 - index
+      })),
+      issuedAt: now,
+      expiresAt: now + 120_000,
+      nonce: '91'.repeat(32)
+    }, table, { now })
+    const config = createSignedAbsenceConfig({
+      relayIds: relays.slice(0, 3).map(bareKeyHex),
+      issuedAt: now,
+      expiresAt: now + 120_000,
+      nonce: '92'.repeat(32)
+    }, table, catalogue, { now })
+    const first = new RelayAbsenceAuthority({ keyPair: relays[0], persistencePath, now: () => now })
+    await first.start()
+    await first.configure({ config, catalogue })
+    await first.createHealth({ tableKey: config.tableKey })
+    const firstBoot = first.bootEpoch
+    const firstGeneration = first.generation
+    await first.stop()
+    const persisted = JSON.parse(await fs.readFile(persistencePath, 'utf8'))
+    t.ok(persisted.generation > firstGeneration, 'synced state records a monotonic generation')
+
+    const second = new RelayAbsenceAuthority({ keyPair: relays[0], persistencePath, now: () => now + 1 })
+    await second.start()
+    t.is(second.bootEpoch, firstBoot + 1, 'filesystem restart increments the Bare boot epoch')
+    t.is(second.getCurrentHealth({ tableKey: config.tableKey }).reason, 'current-health-unavailable', 'boot increment invalidates persisted self-health')
+    await second.stop()
+  } finally {
+    await fs.rm(root, { recursive: true, force: true })
+  }
 })
 
 function bareKeyPair (byte) {

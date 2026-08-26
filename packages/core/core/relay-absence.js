@@ -21,6 +21,8 @@ export const RELAY_ABSENCE_DEFAULT_GRACE_MS = 60_000
 export const RELAY_ABSENCE_DEFAULT_MAX_LEASE_TTL_MS = 15_000
 export const RELAY_ABSENCE_DEFAULT_CERTIFICATE_TTL_MS = 30_000
 export const RELAY_ABSENCE_DEFAULT_HEALTH_TTL_MS = 30_000
+export const RELAY_ABSENCE_DEFAULT_ROTATION_GRACE_MS = 60_000
+export const RELAY_ABSENCE_ROTATION_POLICY = 'expired-health-priority-v1'
 export const RELAY_ABSENCE_CLOCK_SKEW_MS = 5_000
 export const RELAY_ABSENCE_MAX_CONFIG_TTL_MS = 7 * 24 * 60 * 60 * 1000
 export const RELAY_ABSENCE_MAX_CATALOGUE_TTL_MS = 30 * 24 * 60 * 60 * 1000
@@ -30,11 +32,11 @@ export const RELAY_ABSENCE_MAX_CATALOGUE_TTL_MS = 30 * 24 * 60 * 60 * 1000
 // downstream consumer must additionally pin the reviewed feature commit.
 export const RELAY_ABSENCE_VERSION_MANIFEST = Object.freeze({
   artifact: 'p2poker-relay-absence',
-  artifactVersion: '1.0.0',
+  artifactVersion: '1.1.0',
   protocolDomain: RELAY_ABSENCE_DOMAIN,
   protocolVersion: RELAY_ABSENCE_PROTOCOL_VERSION,
   hiveRelayPackageVersion: '0.24.4',
-  pokerServiceManifestVersion: '0.4.0',
+  pokerServiceManifestVersion: '0.4.1',
   reviewedBaseCommit: '53a4ceb2941e677ba1195b7f264f20b20a655dc3',
   clientEntry: 'p2p-hiverelay-client/relay-absence.js',
   relayEntry: 'p2p-hiverelay/core/relay-absence-authority.js',
@@ -72,15 +74,15 @@ const IDENTIFIER = /^[a-z0-9][a-z0-9._:-]{0,63}$/i
 
 const COMMON_KEYS = ['domain', 'version', 'kind']
 const CATALOGUE_KEYS = [...COMMON_KEYS, 'tableKey', 'authority', 'catalogueSeq', 'relays', 'issuedAt', 'expiresAt', 'nonce', 'signature']
-const CONFIG_KEYS = [...COMMON_KEYS, 'tableKey', 'authority', 'configSeq', 'graceMs', 'maxLeaseTtlMs', 'certificateTtlMs', 'catalogueHash', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'relayIds', 'issuedAt', 'expiresAt', 'nonce', 'signature']
+const CONFIG_KEYS = [...COMMON_KEYS, 'tableKey', 'authority', 'configSeq', 'graceMs', 'maxLeaseTtlMs', 'certificateTtlMs', 'rotationPolicy', 'rotationGraceMs', 'catalogueHash', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'relayIds', 'issuedAt', 'expiresAt', 'nonce', 'signature']
 const LEASE_KEYS = [...COMMON_KEYS, 'tableKey', 'handId', 'membershipEpoch', 'playerId', 'sessionId', 'leaseSeq', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'relayId', 'relayBootEpoch', 'graceMs', 'issuedAt', 'expiresAt', 'nonce', 'signature']
 const REQUEST_KEYS = [...COMMON_KEYS, 'tableKey', 'handId', 'membershipEpoch', 'playerId', 'sessionId', 'leaseSeq', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'graceMs', 'leaseIssuedAt', 'leaseExpiresAt', 'issuedAtBoundary', 'issuedAt', 'expiresAt', 'nonce']
 const ATTESTATION_KEYS = [...COMMON_KEYS, 'request', 'requestFingerprint', 'relayId', 'relayBootEpoch', 'lastLeaseFingerprint', 'issuedAt', 'expiresAt', 'signature']
 const CERTIFICATE_KEYS = [...COMMON_KEYS, 'request', 'attestations', 'fingerprint']
 const HEALTH_KEYS = [...COMMON_KEYS, 'tableKey', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'relayId', 'relayBootEpoch', 'healthy', 'discoveryCapable', 'issuedAt', 'expiresAt', 'nonce', 'signature']
-const ROTATION_REQUEST_KEYS = [...COMMON_KEYS, 'tableKey', 'currentRelayRosterSeq', 'currentActiveRelayRosterHash', 'currentRelayEpoch', 'removeRelayId', 'replacementRelayId', 'nextRelayRosterSeq', 'nextActiveRelayRosterHash', 'nextRelayEpoch', 'nextRelayIds', 'replacementHealthFingerprint', 'issuedAt', 'expiresAt', 'nonce']
+const ROTATION_REQUEST_KEYS = [...COMMON_KEYS, 'tableKey', 'currentRelayRosterSeq', 'currentActiveRelayRosterHash', 'currentRelayEpoch', 'removeRelayId', 'replacementRelayId', 'nextRelayRosterSeq', 'nextActiveRelayRosterHash', 'nextRelayEpoch', 'nextRelayIds', 'configFingerprint', 'rotationPolicy', 'rotationGraceMs', 'removedHealthFingerprint', 'removedHealthExpiresAt', 'replacementHealthFingerprint', 'issuedAt', 'expiresAt', 'nonce']
 const ROTATION_APPROVAL_KEYS = [...COMMON_KEYS, 'request', 'requestFingerprint', 'relayId', 'relayBootEpoch', 'issuedAt', 'expiresAt', 'signature']
-const ROTATION_CERTIFICATE_KEYS = [...COMMON_KEYS, 'request', 'replacementHealth', 'approvals', 'fingerprint']
+const ROTATION_CERTIFICATE_KEYS = [...COMMON_KEYS, 'request', 'removedHealth', 'replacementHealth', 'approvals', 'fingerprint']
 
 /** Create a table-authority-signed catalogue of approved independent relays. */
 export function createSignedRelayCatalogue (fields, tableKeyPair, opts = {}) {
@@ -160,6 +162,8 @@ export function createSignedAbsenceConfig (fields, tableKeyPair, catalogue, opts
     graceMs: fields?.graceMs ?? RELAY_ABSENCE_DEFAULT_GRACE_MS,
     maxLeaseTtlMs: fields?.maxLeaseTtlMs ?? RELAY_ABSENCE_DEFAULT_MAX_LEASE_TTL_MS,
     certificateTtlMs: fields?.certificateTtlMs ?? RELAY_ABSENCE_DEFAULT_CERTIFICATE_TTL_MS,
+    rotationPolicy: fields?.rotationPolicy ?? RELAY_ABSENCE_ROTATION_POLICY,
+    rotationGraceMs: fields?.rotationGraceMs ?? RELAY_ABSENCE_DEFAULT_ROTATION_GRACE_MS,
     catalogueHash: artifactFingerprint(checkedCatalogue.catalogue),
     relayRosterSeq: fields?.relayRosterSeq ?? 0,
     activeRelayRosterHash,
@@ -203,6 +207,9 @@ export function normalizeAbsenceConfig (config, opts = {}) {
   const graceMs = positiveMs(config.graceMs, 'graceMs')
   const maxLeaseTtlMs = positiveMs(config.maxLeaseTtlMs, 'maxLeaseTtlMs')
   const certificateTtlMs = positiveMs(config.certificateTtlMs, 'certificateTtlMs')
+  const rotationPolicy = identifier(config.rotationPolicy, 'rotationPolicy')
+  if (rotationPolicy !== RELAY_ABSENCE_ROTATION_POLICY) throw new Error('unsupported rotation policy')
+  const rotationGraceMs = positiveMs(config.rotationGraceMs, 'rotationGraceMs')
   if (graceMs < RELAY_ABSENCE_DEFAULT_GRACE_MS) throw new Error('graceMs below protocol minimum')
   if (maxLeaseTtlMs > graceMs) throw new Error('maxLeaseTtlMs exceeds graceMs')
   if (certificateTtlMs > graceMs) throw new Error('certificateTtlMs exceeds graceMs')
@@ -221,6 +228,8 @@ export function normalizeAbsenceConfig (config, opts = {}) {
     graceMs,
     maxLeaseTtlMs,
     certificateTtlMs,
+    rotationPolicy,
+    rotationGraceMs,
     catalogueHash: hexBytes(config.catalogueHash, 32, 'catalogueHash'),
     relayRosterSeq: uint(config.relayRosterSeq, 'relayRosterSeq'),
     activeRelayRosterHash: expectedHash,
@@ -513,7 +522,7 @@ export function verifyAbsenceCertificate (certificate, opts = {}) {
     const verifyOpts = {
       ...opts,
       roster,
-      requireRelayHealth: opts.allowUntrackedBootEpoch !== true
+      requireRelayHealth: true
     }
     exactObject(certificate, CERTIFICATE_KEYS, CERTIFICATE_KEYS, 'absence certificate')
     common(certificate, RELAY_ABSENCE_KINDS.CERTIFICATE)
@@ -639,21 +648,33 @@ export function createRotationRequest (fields, opts = {}) {
   const catalogueCheck = verifyRelayCatalogue(fields?.catalogue, { now })
   if (!catalogueCheck.ok) throw new Error('invalid relay catalogue: ' + catalogueCheck.reason)
   const catalogue = catalogueCheck.catalogue
+  const configCheck = verifyAbsenceConfig(fields?.config, { catalogue, now })
+  if (!configCheck.ok) throw new Error('invalid absence config: ' + configCheck.reason)
+  const config = configCheck.config
+  if (config.tableKey !== roster.tableKey) throw new Error('config table mismatch')
   validateRosterIndependence(roster.relayIds, catalogue)
   if (computeActiveRelayRosterHash(roster.tableKey, roster.relayIds, catalogue) !== roster.activeRelayRosterHash) {
     throw new Error('active relay roster hash mismatch')
   }
-  const removeRelayId = keyHex(fields?.removeRelayId, 'removeRelayId')
-  const replacementRelayId = keyHex(fields?.replacementRelayId, 'replacementRelayId')
-  if (!roster.relayIds.includes(removeRelayId)) throw new Error('removed relay is not current')
-  if (roster.relayIds.includes(replacementRelayId)) throw new Error('replacement relay is already current')
+  if (Object.prototype.hasOwnProperty.call(fields || {}, 'removeRelayId') ||
+      Object.prototype.hasOwnProperty.call(fields || {}, 'replacementRelayId')) {
+    throw new Error('caller-selected rotation is forbidden')
+  }
+  const relayHealth = Array.isArray(fields?.relayHealth) ? fields.relayHealth : []
+  const removedHealth = selectExpiredRelayHealth(roster, relayHealth, {
+    now,
+    rotationGraceMs: config.rotationGraceMs
+  })
+  if (!removedHealth) throw new Error('expired removed-relay health evidence required')
+  const removeRelayId = removedHealth.relayId
+  const replacementRelayId = deterministicReplacementRelayId(roster, catalogue)
+  const replacementHealth = latestVerifiedHealth(relayHealth, replacementRelayId, { now, roster })
+  if (!replacementHealth || !replacementHealth.healthy || !replacementHealth.discoveryCapable) {
+    throw new Error('deterministic replacement is not healthy and discovery-capable')
+  }
   const nextRelayIds = normalizeRelayIds(roster.relayIds.filter(id => id !== removeRelayId).concat(replacementRelayId))
   validateRosterIndependence(nextRelayIds, catalogue)
   validateReplacementIndependence(replacementRelayId, roster.relayIds, catalogue)
-  const health = verifyRelayHealth(fields?.replacementHealth, { now, roster })
-  if (!health.ok) throw new Error('invalid replacement health: ' + health.reason)
-  if (health.artifact.tableKey !== roster.tableKey || health.artifact.relayId !== replacementRelayId) throw new Error('replacement health context mismatch')
-  if (!health.artifact.healthy || !health.artifact.discoveryCapable) throw new Error('replacement is not healthy and discovery-capable')
   const request = {
     domain: RELAY_ABSENCE_DOMAIN,
     version: RELAY_ABSENCE_PROTOCOL_VERSION,
@@ -668,12 +689,17 @@ export function createRotationRequest (fields, opts = {}) {
     nextActiveRelayRosterHash: computeActiveRelayRosterHash(roster.tableKey, nextRelayIds, catalogue),
     nextRelayEpoch: roster.relayEpoch + 1,
     nextRelayIds,
-    replacementHealthFingerprint: artifactFingerprint(health.artifact),
+    configFingerprint: artifactFingerprint(config),
+    rotationPolicy: config.rotationPolicy,
+    rotationGraceMs: config.rotationGraceMs,
+    removedHealthFingerprint: artifactFingerprint(removedHealth),
+    removedHealthExpiresAt: removedHealth.expiresAt,
+    replacementHealthFingerprint: artifactFingerprint(replacementHealth),
     issuedAt: fields?.issuedAt ?? now,
     expiresAt: fields?.expiresAt ?? (now + RELAY_ABSENCE_DEFAULT_CERTIFICATE_TTL_MS),
     nonce: fields?.nonce ?? randomHex(32)
   }
-  return normalizeRotationRequest(request, { now, roster, catalogue })
+  return normalizeRotationRequest(request, { now, roster, catalogue, config, relayHealth })
 }
 
 export function verifyRotationRequest (request, opts = {}) {
@@ -708,6 +734,11 @@ export function normalizeRotationRequest (request, opts = {}) {
     nextActiveRelayRosterHash: hexBytes(request.nextActiveRelayRosterHash, 32, 'nextActiveRelayRosterHash'),
     nextRelayEpoch: uint(request.nextRelayEpoch, 'nextRelayEpoch'),
     nextRelayIds,
+    configFingerprint: hexBytes(request.configFingerprint, 32, 'configFingerprint'),
+    rotationPolicy: identifier(request.rotationPolicy, 'rotationPolicy'),
+    rotationGraceMs: positiveMs(request.rotationGraceMs, 'rotationGraceMs'),
+    removedHealthFingerprint: hexBytes(request.removedHealthFingerprint, 32, 'removedHealthFingerprint'),
+    removedHealthExpiresAt: uint(request.removedHealthExpiresAt, 'removedHealthExpiresAt'),
     replacementHealthFingerprint: hexBytes(request.replacementHealthFingerprint, 32, 'replacementHealthFingerprint'),
     issuedAt,
     expiresAt,
@@ -716,6 +747,7 @@ export function normalizeRotationRequest (request, opts = {}) {
   if (out.nextRelayRosterSeq !== out.currentRelayRosterSeq + 1) throw new Error('rotation roster sequence must increment once')
   if (out.nextRelayEpoch !== out.currentRelayEpoch + 1) throw new Error('rotation epoch must increment once')
   if (!out.nextRelayIds.includes(out.replacementRelayId) || out.nextRelayIds.includes(out.removeRelayId)) throw new Error('rotation membership mismatch')
+  if (out.issuedAt < out.removedHealthExpiresAt + out.rotationGraceMs) throw new Error('rotation grace not elapsed')
   if (opts.roster) {
     const roster = relayRosterTuple(opts.roster)
     if (out.tableKey !== roster.tableKey || out.currentRelayRosterSeq !== roster.relayRosterSeq ||
@@ -736,11 +768,36 @@ export function normalizeRotationRequest (request, opts = {}) {
       if (computeActiveRelayRosterHash(roster.tableKey, roster.relayIds, catalogue) !== roster.activeRelayRosterHash) {
         throw new Error('active relay roster hash mismatch')
       }
+      if (deterministicReplacementRelayId(roster, catalogue) !== out.replacementRelayId) {
+        throw new Error('non-deterministic replacement')
+      }
     }
     validateRosterIndependence(out.nextRelayIds, catalogue)
     if (opts.roster) validateReplacementIndependence(out.replacementRelayId, relayRosterTuple(opts.roster).relayIds, catalogue)
     const expectedHash = computeActiveRelayRosterHash(out.tableKey, out.nextRelayIds, catalogue)
     if (expectedHash !== out.nextActiveRelayRosterHash) throw new Error('next relay roster hash mismatch')
+  }
+  if (!opts.config) throw new Error('signed rotation policy config required')
+  const configCheck = verifyAbsenceConfig(opts.config, {
+    catalogue: opts.catalogue,
+    now,
+    allowExpired: opts.allowExpired
+  })
+  if (!configCheck.ok) throw new Error(configCheck.reason)
+  const config = configCheck.config
+  if (config.tableKey !== out.tableKey) throw new Error('config table mismatch')
+  if (artifactFingerprint(config) !== out.configFingerprint || config.rotationPolicy !== out.rotationPolicy ||
+      config.rotationGraceMs !== out.rotationGraceMs) throw new Error('rotation policy mismatch')
+  if (opts.roster && Array.isArray(opts.relayHealth)) {
+    const removedHealth = selectExpiredRelayHealth(relayRosterTuple(opts.roster), opts.relayHealth, {
+      now,
+      rotationGraceMs: config.rotationGraceMs
+    })
+    if (!removedHealth || removedHealth.relayId !== out.removeRelayId ||
+        removedHealth.expiresAt !== out.removedHealthExpiresAt ||
+        artifactFingerprint(removedHealth) !== out.removedHealthFingerprint) {
+      throw new Error('removed health evidence is not authoritative')
+    }
   }
   return out
 }
@@ -801,7 +858,7 @@ export function normalizeRotationApproval (approval, opts = {}) {
   return Object.freeze(out)
 }
 
-export function createRotationCertificate (request, replacementHealth, approvals, opts = {}) {
+export function createRotationCertificate (request, removedHealth, replacementHealth, approvals, opts = {}) {
   const sortedApprovals = Array.isArray(approvals)
     ? approvals.slice().sort((a, b) => String(a?.relayId || '').localeCompare(String(b?.relayId || '')))
     : approvals
@@ -810,6 +867,7 @@ export function createRotationCertificate (request, replacementHealth, approvals
     version: RELAY_ABSENCE_PROTOCOL_VERSION,
     kind: RELAY_ABSENCE_KINDS.ROTATION_CERTIFICATE,
     request,
+    removedHealth,
     replacementHealth,
     approvals: sortedApprovals,
     fingerprint: ''
@@ -835,15 +893,40 @@ export function verifyRotationCertificate (certificate, opts = {}) {
       ...opts,
       roster,
       catalogue,
-      requireRelayHealth: opts.allowUntrackedBootEpoch !== true
+      requireRelayHealth: true
     }
     const request = normalizeRotationRequest(certificate.request, verifyOpts)
+    const removedHealthCheck = verifyRelayHealth(certificate.removedHealth, {
+      now: opts.now,
+      roster,
+      allowExpired: true
+    })
+    if (!removedHealthCheck.ok) throw new Error(removedHealthCheck.reason)
+    const removedHealth = removedHealthCheck.artifact
+    if (removedHealth.relayId !== request.removeRelayId || removedHealth.tableKey !== request.tableKey ||
+        removedHealth.expiresAt !== request.removedHealthExpiresAt ||
+        artifactFingerprint(removedHealth) !== request.removedHealthFingerprint) {
+      throw new Error('removed health evidence mismatch')
+    }
+    if (integerOption(opts.now, Date.now()) < removedHealth.expiresAt + request.rotationGraceMs) {
+      throw new Error('rotation grace not elapsed')
+    }
+    const authoritativeRemoved = selectExpiredRelayHealth(roster, opts.relayHealth, {
+      now: integerOption(opts.now, Date.now()),
+      rotationGraceMs: request.rotationGraceMs
+    })
+    if (!authoritativeRemoved || artifactFingerprint(authoritativeRemoved) !== artifactFingerprint(removedHealth)) {
+      throw new Error('removed health evidence is not authoritative')
+    }
     const replacementHealthCheck = verifyRelayHealth(certificate.replacementHealth, { now: opts.now, roster })
     if (!replacementHealthCheck.ok) throw new Error(replacementHealthCheck.reason)
     const replacementHealth = replacementHealthCheck.artifact
     if (replacementHealth.relayId !== request.replacementRelayId || replacementHealth.tableKey !== request.tableKey) throw new Error('replacement health context mismatch')
     if (!replacementHealth.healthy || !replacementHealth.discoveryCapable) throw new Error('replacement is not healthy and discovery-capable')
     if (artifactFingerprint(replacementHealth) !== request.replacementHealthFingerprint) throw new Error('replacement health fingerprint mismatch')
+    const replacementBoot = bootEpochFor(opts.relayHealth, replacementHealth.relayId, verifyOpts)
+    if (replacementBoot == null) throw new Error('relay health required')
+    if (replacementHealth.relayBootEpoch !== replacementBoot) throw new Error('stale relay boot epoch')
     if (!Array.isArray(certificate.approvals) || certificate.approvals.length !== RELAY_ABSENCE_QUORUM) throw new Error('rotation requires exactly two approvals')
     const approvals = certificate.approvals.map(item => {
       const checked = verifyRotationApproval(item, verifyOpts)
@@ -859,6 +942,7 @@ export function verifyRotationCertificate (certificate, opts = {}) {
       version: RELAY_ABSENCE_PROTOCOL_VERSION,
       kind: RELAY_ABSENCE_KINDS.ROTATION_CERTIFICATE,
       request,
+      removedHealth,
       replacementHealth,
       approvals,
       fingerprint: hexBytes(certificate.fingerprint, 32, 'fingerprint')
@@ -953,6 +1037,33 @@ export function absenceContextFingerprint (request) {
   })
 }
 
+export function relayRotationTupleKey (request) {
+  return hashRelayAbsenceValue({
+    domain: RELAY_ABSENCE_DOMAIN,
+    version: RELAY_ABSENCE_PROTOCOL_VERSION,
+    kind: 'relay-rotation-current-tuple',
+    tableKey: keyHex(request?.tableKey, 'tableKey'),
+    relayRosterSeq: uint(request?.currentRelayRosterSeq, 'currentRelayRosterSeq'),
+    activeRelayRosterHash: hexBytes(request?.currentActiveRelayRosterHash, 32, 'currentActiveRelayRosterHash'),
+    relayEpoch: uint(request?.currentRelayEpoch, 'currentRelayEpoch')
+  })
+}
+
+export function relayRotationSuccessorFingerprint (request) {
+  return hashRelayAbsenceValue({
+    domain: RELAY_ABSENCE_DOMAIN,
+    version: RELAY_ABSENCE_PROTOCOL_VERSION,
+    kind: 'relay-rotation-successor',
+    tupleKey: relayRotationTupleKey(request),
+    removeRelayId: keyHex(request?.removeRelayId, 'removeRelayId'),
+    replacementRelayId: keyHex(request?.replacementRelayId, 'replacementRelayId'),
+    nextRelayRosterSeq: uint(request?.nextRelayRosterSeq, 'nextRelayRosterSeq'),
+    nextActiveRelayRosterHash: hexBytes(request?.nextActiveRelayRosterHash, 32, 'nextActiveRelayRosterHash'),
+    nextRelayEpoch: uint(request?.nextRelayEpoch, 'nextRelayEpoch'),
+    nextRelayIds: normalizeRelayIds(request?.nextRelayIds)
+  })
+}
+
 export function hashRelayAbsenceValue (value) {
   const digest = b4a.alloc(32)
   sodium.crypto_generichash(digest, b4a.from(stable(value), 'utf8'))
@@ -1014,12 +1125,7 @@ function assertRosterContext (value, rosterValue) {
 }
 
 function bootEpochFor (relayHealth, relayId, opts = {}) {
-  if (!relayHealth) return null
-  if (!Array.isArray(relayHealth)) {
-    if (opts.allowUntrackedBootEpoch !== true) return null
-    const value = relayHealth[relayId]
-    return value == null ? null : positiveUint(value, 'relay boot epoch')
-  }
+  if (!Array.isArray(relayHealth)) return null
   let newest = null
   for (const statement of relayHealth) {
     const checked = verifyRelayHealth(statement, {
@@ -1038,11 +1144,12 @@ function bootEpochFor (relayHealth, relayId, opts = {}) {
 function normalizeCatalogueRelays (relays) {
   if (!Array.isArray(relays) || relays.length < RELAY_ABSENCE_ROSTER_SIZE) throw new Error('catalogue requires at least three relays')
   const normalized = relays.map((entry, index) => {
-    exactObject(entry, ['relayId', 'operatorId', 'failureDomainId'], ['relayId', 'operatorId', 'failureDomainId'], 'catalogue relay ' + index)
+    exactObject(entry, ['relayId', 'operatorId', 'failureDomainId', 'rotationPriority'], ['relayId', 'operatorId', 'failureDomainId', 'rotationPriority'], 'catalogue relay ' + index)
     return Object.freeze({
       relayId: keyHex(entry.relayId, 'relayId'),
       operatorId: identifier(entry.operatorId, 'operatorId'),
-      failureDomainId: identifier(entry.failureDomainId, 'failureDomainId')
+      failureDomainId: identifier(entry.failureDomainId, 'failureDomainId'),
+      rotationPriority: uint(entry.rotationPriority, 'rotationPriority')
     })
   }).sort((a, b) => a.relayId.localeCompare(b.relayId))
   if (new Set(normalized.map(entry => entry.relayId)).size !== normalized.length) throw new Error('duplicate catalogue relay identity')
@@ -1073,6 +1180,52 @@ function validateReplacementIndependence (replacementRelayId, currentRelayIds, c
   const current = currentRelayIds.map(relayId => catalogue.relays.find(relay => relay.relayId === relayId))
   if (current.some(relay => relay.operatorId === replacement.operatorId)) throw new Error('replacement operator matches current roster')
   if (current.some(relay => relay.failureDomainId === replacement.failureDomainId)) throw new Error('replacement failure domain matches current roster')
+}
+
+function deterministicReplacementRelayId (roster, catalogue) {
+  roster = relayRosterTuple(roster)
+  const candidates = catalogue.relays.filter(candidate => {
+    if (roster.relayIds.includes(candidate.relayId)) return false
+    try {
+      validateReplacementIndependence(candidate.relayId, roster.relayIds, catalogue)
+      return true
+    } catch {
+      return false
+    }
+  }).sort((a, b) => b.rotationPriority - a.rotationPriority || a.relayId.localeCompare(b.relayId))
+  if (candidates.length === 0) throw new Error('no deterministic approved replacement')
+  return candidates[0].relayId
+}
+
+function latestVerifiedHealth (relayHealth, relayId, opts = {}) {
+  if (!Array.isArray(relayHealth)) return null
+  let newest = null
+  for (const statement of relayHealth) {
+    const checked = verifyRelayHealth(statement, {
+      now: opts.now,
+      roster: opts.roster,
+      allowExpired: opts.allowExpired
+    })
+    if (!checked.ok || checked.artifact.relayId !== relayId) continue
+    if (!newest || checked.artifact.relayBootEpoch > newest.relayBootEpoch ||
+        (checked.artifact.relayBootEpoch === newest.relayBootEpoch && checked.artifact.issuedAt > newest.issuedAt)) {
+      newest = checked.artifact
+    }
+  }
+  return newest
+}
+
+function selectExpiredRelayHealth (roster, relayHealth, opts = {}) {
+  roster = relayRosterTuple(roster)
+  const now = integerOption(opts.now, Date.now())
+  const graceMs = positiveMs(opts.rotationGraceMs, 'rotationGraceMs')
+  const eligible = []
+  for (const relayId of roster.relayIds) {
+    const health = latestVerifiedHealth(relayHealth, relayId, { now, roster, allowExpired: true })
+    if (health && now >= health.expiresAt + graceMs) eligible.push(health)
+  }
+  eligible.sort((a, b) => a.expiresAt - b.expiresAt || a.relayId.localeCompare(b.relayId))
+  return eligible[0] || null
 }
 
 function validity (artifact, opts = {}) {
@@ -1222,6 +1375,12 @@ function reasonFromError (err) {
     ['relay health required', 'relay-health-required'],
     ['not healthy and discovery-capable', 'replacement-unhealthy'],
     ['surviving relay quorum', 'invalid-rotation-quorum'],
+    ['conflicting successor', 'conflicting-successor'],
+    ['caller-selected rotation', 'caller-selected-rotation-forbidden'],
+    ['non-deterministic replacement', 'non-deterministic-replacement'],
+    ['rotation grace not elapsed', 'rotation-grace-not-elapsed'],
+    ['removed health evidence is not authoritative', 'removed-health-not-authoritative'],
+    ['expired removed-relay health evidence required', 'removed-health-required'],
     ['exactly two', 'relay-quorum-unavailable'],
     ['replay guard required', 'replay-guard-required']
   ]

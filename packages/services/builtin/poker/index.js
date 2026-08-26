@@ -107,14 +107,15 @@ export class PokerApp extends ServiceProvider {
   manifest () {
     return {
       name: 'poker',
-      version: '0.4.0',
+      version: '0.4.1',
       description: 'Card-blind signed-log substrate for turn-based games',
       capabilities: [
         'createTable', 'submitEntry', 'getLog', 'getState', 'listTables',
         'createAuthorized', 'requestWriter', 'requestWriterClaim', 'getWriterClaims',
         'grantWriter', 'revokeWriter', 'closeAuthorized',
         'announcePresence', 'getPresence',
-        'configureRelayAbsence', 'publishRelayHealth', 'observeRelayHealth',
+        'configureRelayAbsence', 'publishRelayHealth', 'publishCurrentRelayHealth',
+        'getCurrentRelayHealth', 'observeRelayHealth',
         'announceLivenessLease', 'requestAbsenceAttestation',
         'getAbsenceAttestation', 'retainAbsenceCertificate', 'getAbsenceCertificate',
         'getRelayRoster', 'getRelayAbsenceDiagnostics',
@@ -134,7 +135,15 @@ export class PokerApp extends ServiceProvider {
       this.absenceAuthority = new RelayAbsenceAuthority({
         ...this._absenceOpts,
         keyPair: relayKeyPair,
+        maxTables: this.maxTables,
+        tableActive: tableKey => this._tables.has(tableKey),
         log: this._log
+      })
+    }
+    if (this.absenceAuthority?.bindTableLifecycle) {
+      this.absenceAuthority.bindTableLifecycle({
+        maxTables: this.maxTables,
+        tableActive: tableKey => this._tables.has(tableKey)
       })
     }
     if (this.absenceAuthority && !this.absenceAuthority.started) await this.absenceAuthority.start(context)
@@ -366,6 +375,16 @@ export class PokerApp extends ServiceProvider {
     const authority = this._relayAbsence()
     if (!authority.ok) return authority
     return authority.value.createHealth(stripInjectedClock(args))
+  }
+
+  async publishCurrentRelayHealth (args) {
+    return this.publishRelayHealth(args)
+  }
+
+  getCurrentRelayHealth (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.getCurrentHealth(stripInjectedClock(args))
   }
 
   async observeRelayHealth (args) {

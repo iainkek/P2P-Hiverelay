@@ -17,11 +17,15 @@ The packages are versioned in lockstep.
   current-roster relays can attest the same expired lease context after the
   default 60-second grace; one relay, mixed contexts, stale boot/roster epochs,
   replay, early issuance, and newer leases fail closed. Relay health is signed
-  and short-lived, persistence retains monotonic high-water marks across a boot
-  epoch increment, and the two surviving relays can atomically rotate an outage
-  only to a signed-catalogue replacement with an independent operator and
-  failure domain. The client verifier is shared by Node and Bare, while Poker
-  service diagnostics expose only stable route/stage/reason labels and artifact
+  and short-lived, derived only from internal relay probes, and persistence
+  retains monotonic high-water marks across a boot epoch increment while
+  invalidating stale self-health. Rotation is pre-authorized by signed grace,
+  deterministic priority, operator, and failure-domain policy: both survivors
+  must retain the same expired removed-health fingerprint, and a durable lock
+  permits only one successor per exact current tuple across restart. Atomic
+  file/generation persistence, bounded Poker-table lifecycle state, and actual
+  filesystem restart coverage are shared by Node and Bare. Poker service
+  diagnostics expose only stable route/stage/reason labels and artifact
   fingerprints.
 
 ## [0.24.4] — 2026-08-06

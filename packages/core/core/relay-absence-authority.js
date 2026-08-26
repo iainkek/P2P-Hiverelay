@@ -8,7 +8,7 @@
  * weaken monotonic checks.
  */
 
-import { chmod, readFile, writeFile, rename, mkdir, unlink } from 'fs/promises'
+import { chmod, open, readFile, rename, mkdir, unlink, writeFile } from 'fs/promises'
 import { basename, dirname, join } from 'path'
 import b4a from 'b4a'
 import sodium from 'sodium-universal'
@@ -24,6 +24,8 @@ import {
   evaluateRelayQuorum,
   hashRelayAbsenceValue,
   redactRelayAbsenceResult,
+  relayRotationSuccessorFingerprint,
+  relayRotationTupleKey,
   relayRosterTuple,
   verifyAbsenceCertificate,
   verifyAbsenceConfig,
@@ -46,12 +48,18 @@ export class RelayAbsenceAuthority {
     this.maxRetained = Number.isSafeInteger(opts.maxRetained) && opts.maxRetained > 0
       ? opts.maxRetained
       : RELAY_ABSENCE_MAX_RETAINED
+    this.maxTables = Number.isSafeInteger(opts.maxTables) && opts.maxTables > 0 ? opts.maxTables : 1024
+    this.healthProbe = typeof opts.healthProbe === 'function' ? opts.healthProbe : null
+    this.tableActive = typeof opts.tableActive === 'function' ? opts.tableActive : null
     this._now = typeof opts.now === 'function' ? opts.now : Date.now
     this._log = typeof opts.log === 'function' ? opts.log : () => {}
     this.relayId = null
     this.bootEpoch = 0
+    this.generation = 0
     this.started = false
     this.tables = new Map()
+    this._context = null
+    this._transitionWrites = new Map()
   }
 
   async start (context = {}) {
@@ -59,6 +67,7 @@ export class RelayAbsenceAuthority {
     this.keyPair = this.keyPair || context.node?.keyPair || context.node?.swarm?.keyPair || null
     requireKeyPair(this.keyPair)
     this.relayId = b4a.toString(this.keyPair.publicKey, 'hex').toLowerCase()
+    this._context = context
     if (!this.persistence) {
       const config = context.config && typeof context.config === 'object' ? context.config : {}
       const absence = config.relayAbsence && typeof config.relayAbsence === 'object' ? config.relayAbsence : {}
@@ -75,6 +84,7 @@ export class RelayAbsenceAuthority {
     const snapshot = await this.persistence.load()
     if (snapshot) this._hydrate(snapshot)
     this.bootEpoch++
+    for (const record of this.tables.values()) record.relayHealth.delete(this.relayId)
     this.started = true
     try {
       await this._save()
@@ -87,6 +97,7 @@ export class RelayAbsenceAuthority {
 
   async stop () {
     if (!this.started) return
+    this._prune()
     await this._save()
     this.started = false
   }
@@ -98,6 +109,13 @@ export class RelayAbsenceAuthority {
     if (!checked.ok) return diagnostic('configure', 'verify', checked.reason, { paused: true })
     const next = checked.config
     const existing = this.tables.get(next.tableKey)
+    const activeTables = [...this.tables.values()].filter(record =>
+      record.config.expiresAt >= now && (!this.tableActive || this.tableActive(record.tableKey))
+    ).length
+    if (!existing && activeTables >= this.maxTables) return diagnostic('configure', 'capacity', 'max-tables', { paused: true })
+    if (!existing && this.tableActive && !this.tableActive(next.tableKey)) {
+      return diagnostic('configure', 'table', 'poker-table-required', { paused: true })
+    }
     if (existing) {
       if (next.configSeq < existing.config.configSeq) return diagnostic('configure', 'sequence', 'stale-config', { paused: true })
       if (next.configSeq === existing.config.configSeq) {
@@ -123,15 +141,22 @@ export class RelayAbsenceAuthority {
 
   async createHealth (args = {}) {
     this._assertStarted()
+    if (Object.prototype.hasOwnProperty.call(args, 'healthy') || Object.prototype.hasOwnProperty.call(args, 'discoveryCapable')) {
+      return diagnostic('relay-health', 'probe', 'caller-health-override', { paused: true })
+    }
     const now = this._time(args.now)
     const record = this._activeTable(args.tableKey, now)
     if (!record.ok) return record
+    const probe = await this._probeHealth()
+    if (!probe || typeof probe.healthy !== 'boolean' || typeof probe.discoveryCapable !== 'boolean') {
+      return diagnostic('relay-health', 'probe', 'internal-probe-invalid', { paused: true })
+    }
     const health = createRelayHealth({
       ...record.record.roster,
       relayId: this.relayId,
       relayBootEpoch: this.bootEpoch,
-      healthy: args.healthy !== false,
-      discoveryCapable: args.discoveryCapable !== false,
+      healthy: probe.healthy,
+      discoveryCapable: probe.discoveryCapable,
       issuedAt: now,
       expiresAt: args.expiresAt ?? (now + RELAY_ABSENCE_DEFAULT_HEALTH_TTL_MS),
       nonce: args.nonce
@@ -139,6 +164,19 @@ export class RelayAbsenceAuthority {
     const observed = await this.observeHealth({ health, now })
     if (!observed.ok) return observed
     return { ok: true, health }
+  }
+
+  getCurrentHealth (args = {}) {
+    this._assertStarted()
+    const record = this.tables.get(String(args.tableKey || '').toLowerCase())
+    if (!record) return diagnostic('relay-health', 'lookup', 'no-such-table', { paused: true })
+    const health = record.relayHealth.get(this.relayId)
+    if (!health || health.relayBootEpoch !== this.bootEpoch) {
+      return diagnostic('relay-health', 'lookup', 'current-health-unavailable', { paused: true })
+    }
+    const checked = verifyRelayHealth(health, { now: this._time(args.now), roster: record.roster })
+    if (!checked.ok) return diagnostic('relay-health', 'lookup', checked.reason, { paused: true })
+    return { ok: true, health: checked.artifact }
   }
 
   async observeHealth (args = {}) {
@@ -285,6 +323,10 @@ export class RelayAbsenceAuthority {
     const recordResult = this._activeTable(tableKey, now)
     if (!recordResult.ok) return recordResult
     const record = recordResult.record
+    const ownAttestation = args.certificate?.attestations?.find(item => item?.relayId === this.relayId)
+    if (ownAttestation && ownAttestation.relayBootEpoch !== this.bootEpoch) {
+      return diagnostic('absence', 'certificate', 'stale-relay-boot-epoch', { paused: true })
+    }
     const beforeGuard = record.replayGuard.snapshot()
     const checked = verifyAbsenceCertificate(args.certificate, {
       now,
@@ -321,33 +363,69 @@ export class RelayAbsenceAuthority {
     const recordResult = this._activeTable(tableKey, now)
     if (!recordResult.ok) return recordResult
     const record = recordResult.record
-    const requestCheck = verifyRotationRequest(args.request, {
+    let tupleKey
+    let successorFingerprint
+    try {
+      tupleKey = relayRotationTupleKey(args.request)
+      successorFingerprint = relayRotationSuccessorFingerprint(args.request)
+    } catch (err) {
+      return diagnostic('relay-roster', 'rotation-request', reason(err), { paused: true })
+    }
+    const existingLock = record.transitionLocks.get(tupleKey)
+    const pendingWrite = this._transitionWrites.get(tupleKey)
+    if (pendingWrite) {
+      await pendingWrite
+      return this.approveRotation(args)
+    }
+    if (existingLock && existingLock.successorFingerprint !== successorFingerprint) {
+      return diagnostic('relay-roster', 'transition-lock', 'conflicting-successor', { paused: true })
+    }
+    if (existingLock?.approval?.relayBootEpoch === this.bootEpoch) {
+      return {
+        ok: true,
+        approval: existingLock.approval,
+        request: existingLock.request,
+        requestFingerprint: existingLock.requestFingerprint,
+        idempotent: true
+      }
+    }
+    const relayHealth = [...record.relayHealth.values()]
+    const requestCheck = verifyRotationRequest(existingLock?.request || args.request, {
       now,
       roster: record.roster,
-      catalogue: record.catalogue
+      catalogue: record.catalogue,
+      config: record.config,
+      relayHealth
     })
     if (!requestCheck.ok) return requestCheck
     const request = requestCheck.request
     if (!record.roster.relayIds.includes(this.relayId) || request.removeRelayId === this.relayId) {
       return diagnostic('relay-roster', 'rotation-approval', 'not-surviving-relay', { paused: true })
     }
-    const replacementCheck = verifyRelayHealth(args.replacementHealth, { now, roster: record.roster })
-    if (!replacementCheck.ok) return diagnostic('relay-roster', 'replacement-health', replacementCheck.reason, { paused: true })
-    const replacementHealth = replacementCheck.artifact
-    if (replacementHealth.relayId !== request.replacementRelayId || artifactFingerprint(replacementHealth) !== request.replacementHealthFingerprint) {
+    const removedHealth = record.relayHealth.get(request.removeRelayId)
+    if (!removedHealth || artifactFingerprint(removedHealth) !== request.removedHealthFingerprint ||
+        removedHealth.expiresAt !== request.removedHealthExpiresAt) {
+      return diagnostic('relay-roster', 'removed-health', 'removed-health-not-authoritative', { paused: true })
+    }
+    if (now < removedHealth.expiresAt + request.rotationGraceMs) {
+      return diagnostic('relay-roster', 'removed-health', 'rotation-grace-not-elapsed', { paused: true })
+    }
+    const replacementHealth = record.relayHealth.get(request.replacementRelayId)
+    if (!replacementHealth || artifactFingerprint(replacementHealth) !== request.replacementHealthFingerprint) {
       return diagnostic('relay-roster', 'replacement-health', 'mixed-context', { paused: true })
     }
     if (!replacementHealth.healthy || !replacementHealth.discoveryCapable) {
       return diagnostic('relay-roster', 'replacement-health', 'replacement-unhealthy', { paused: true })
     }
     const requestFingerprint = artifactFingerprint(request)
-    if (record.issuedRotation.has(requestFingerprint)) {
+    if (record.issuedRotation.has(requestFingerprint) && !existingLock) {
       return diagnostic('relay-roster', 'rotation-approval', 'request-replay', {
         certificateFingerprint: requestFingerprint,
         paused: true
       })
     }
     for (const item of record.issuedRotation.values()) {
+      if (existingLock && item.approval.requestFingerprint === existingLock.requestFingerprint) continue
       if (sameRotationContext(item.approval.request, request)) {
         return diagnostic('relay-roster', 'rotation-approval', 'rotation-context-replay', {
           certificateFingerprint: item.approval.requestFingerprint,
@@ -361,23 +439,82 @@ export class RelayAbsenceAuthority {
         relayBootEpoch: this.bootEpoch,
         issuedAt: now,
         expiresAt: request.expiresAt
-      }, { now, roster: record.roster, catalogue: record.catalogue })
+      }, {
+        now,
+        roster: record.roster,
+        catalogue: record.catalogue,
+        config: record.config,
+        relayHealth
+      })
     } catch (err) {
       return diagnostic('relay-roster', 'rotation-approval', reason(err), { paused: true })
     }
     const before = this._stateData()
     record.issuedRotation.set(requestFingerprint, { expiresAt: request.expiresAt, approval })
-    record.relayHealth.set(replacementHealth.relayId, replacementHealth)
+    record.transitionLocks.set(tupleKey, {
+      tupleKey,
+      successorFingerprint,
+      requestFingerprint,
+      request,
+      approval,
+      certificateFingerprint: null,
+      lockedAt: now
+    })
     trimMap(record.issuedRotation, this.maxRetained)
-    const saved = await this._commitOrRollback(before, 'rotation-approval')
+    const write = this._commitOrRollback(before, 'rotation-approval')
+    this._transitionWrites.set(tupleKey, write)
+    let saved
+    try {
+      saved = await write
+    } finally {
+      if (this._transitionWrites.get(tupleKey) === write) this._transitionWrites.delete(tupleKey)
+    }
     if (!saved.ok) return saved
-    return { ok: true, approval, requestFingerprint }
+    return { ok: true, approval, request, requestFingerprint }
   }
 
   async applyRotation (args = {}) {
     this._assertStarted()
     const now = this._time(args.now)
     const tableKey = String(args.certificate?.request?.tableKey || '').toLowerCase()
+    const existingRecord = this.tables.get(tableKey)
+    if (!existingRecord) return diagnostic('relay-roster', 'rotation-apply', 'no-such-table', { paused: true })
+    const selfArtifacts = [
+      args.certificate?.removedHealth,
+      args.certificate?.replacementHealth,
+      ...(Array.isArray(args.certificate?.approvals) ? args.certificate.approvals : [])
+    ].filter(item => item?.relayId === this.relayId)
+    if (selfArtifacts.some(item => item.relayBootEpoch !== this.bootEpoch)) {
+      return diagnostic('relay-roster', 'rotation-certificate', 'stale-relay-boot-epoch', { paused: true })
+    }
+    let tupleKey
+    let successorFingerprint
+    try {
+      tupleKey = relayRotationTupleKey(args.certificate?.request)
+      successorFingerprint = relayRotationSuccessorFingerprint(args.certificate?.request)
+    } catch (err) {
+      return diagnostic('relay-roster', 'rotation-certificate', reason(err), { paused: true })
+    }
+    const pendingWrite = this._transitionWrites.get(tupleKey)
+    if (pendingWrite) {
+      await pendingWrite
+      return this.applyRotation(args)
+    }
+    const existingLock = existingRecord.transitionLocks.get(tupleKey)
+    if (existingLock && existingLock.successorFingerprint !== successorFingerprint) {
+      return diagnostic('relay-roster', 'transition-lock', 'conflicting-successor', { paused: true })
+    }
+    const requestedNext = args.certificate?.request
+    if (existingLock && requestedNext && existingRecord.roster.relayRosterSeq === requestedNext.nextRelayRosterSeq &&
+        existingRecord.roster.activeRelayRosterHash === requestedNext.nextActiveRelayRosterHash &&
+        existingRecord.roster.relayEpoch === requestedNext.nextRelayEpoch) {
+      return {
+        ok: true,
+        roster: existingRecord.roster,
+        certificateFingerprint: existingLock.certificateFingerprint,
+        idempotent: true
+      }
+    }
     const recordResult = this._activeTable(tableKey, now)
     if (!recordResult.ok) return recordResult
     const record = recordResult.record
@@ -385,6 +522,7 @@ export class RelayAbsenceAuthority {
       now,
       roster: record.roster,
       catalogue: record.catalogue,
+      config: record.config,
       relayHealth: [...record.relayHealth.values()],
       requireRelayHealth: true
     })
@@ -398,12 +536,29 @@ export class RelayAbsenceAuthority {
     const before = this._stateData()
     record.roster = checked.roster
     record.rotations.set(checked.fingerprint, checked.certificate)
+    const ownApproval = checked.certificate.approvals.find(item => item.relayId === this.relayId) || existingLock?.approval || null
+    record.transitionLocks.set(tupleKey, {
+      tupleKey,
+      successorFingerprint,
+      requestFingerprint: artifactFingerprint(checked.certificate.request),
+      request: checked.certificate.request,
+      approval: ownApproval,
+      certificateFingerprint: checked.fingerprint,
+      lockedAt: existingLock?.lockedAt ?? now
+    })
     // Every prior statement names the old tuple, including the replacement's
     // pre-rotation health proof. Clear them atomically so the new epoch pauses
     // until active relays publish health bound to the new tuple.
     record.relayHealth = new Map()
     trimMap(record.rotations, this.maxRetained)
-    const saved = await this._commitOrRollback(before, 'rotation-apply')
+    const write = this._commitOrRollback(before, 'rotation-apply')
+    this._transitionWrites.set(tupleKey, write)
+    let saved
+    try {
+      saved = await write
+    } finally {
+      if (this._transitionWrites.get(tupleKey) === write) this._transitionWrites.delete(tupleKey)
+    }
     if (!saved.ok) return saved
     return { ok: true, roster: checked.roster, certificateFingerprint: checked.fingerprint }
   }
@@ -443,6 +598,9 @@ export class RelayAbsenceAuthority {
     tableKey = String(tableKey || '').toLowerCase()
     const record = this.tables.get(tableKey)
     if (!record) return diagnostic('relay-absence', 'table', 'no-such-table', { paused: true })
+    if (this.tableActive && !this.tableActive(tableKey)) {
+      return diagnostic('relay-absence', 'table', 'poker-table-inactive', { paused: true })
+    }
     const checked = verifyAbsenceConfig(record.config, { catalogue: record.catalogue, now })
     if (!checked.ok) return diagnostic('relay-absence', 'config', checked.reason, { paused: true })
     return { ok: true, record }
@@ -464,11 +622,16 @@ export class RelayAbsenceAuthority {
 
   _prune () {
     const now = this._time()
-    for (const record of this.tables.values()) {
+    for (const [tableKey, record] of this.tables) {
+      if (record.config.expiresAt < now || (this.tableActive && !this.tableActive(tableKey))) {
+        this.tables.delete(tableKey)
+        continue
+      }
       for (const [key, item] of record.issuedAbsence) if (item.expiresAt < now) record.issuedAbsence.delete(key)
       for (const [key, item] of record.issuedRotation) if (item.expiresAt < now) record.issuedRotation.delete(key)
       for (const [key, certificate] of record.certificates) if (certificate.request.expiresAt < now) record.certificates.delete(key)
       record.replayGuard.prune(now)
+      trimMap(record.transitionLocks, this.maxRetained)
     }
   }
 
@@ -485,6 +648,7 @@ export class RelayAbsenceAuthority {
       issuedRotation: sortedEntries(record.issuedRotation),
       certificates: sortedEntries(record.certificates),
       rotations: sortedEntries(record.rotations),
+      transitionLocks: sortedEntries(record.transitionLocks),
       replayGuard: opts.replayOverride?.get(record.tableKey) || record.replayGuard.snapshot()
     }))
     return {
@@ -492,12 +656,13 @@ export class RelayAbsenceAuthority {
       protocolVersion: RELAY_ABSENCE_PROTOCOL_VERSION,
       relayId: this.relayId,
       bootEpoch: this.bootEpoch,
+      generation: opts.generation ?? this.generation,
       tables
     }
   }
 
-  _snapshot () {
-    const data = this._stateData()
+  _snapshot (generation) {
+    const data = this._stateData({ generation })
     const digest = b4a.from(hashRelayAbsenceValue(data), 'hex')
     const signature = b4a.alloc(sodium.crypto_sign_BYTES)
     sodium.crypto_sign_detached(signature, digest, this.keyPair.secretKey)
@@ -543,15 +708,20 @@ export class RelayAbsenceAuthority {
       record.issuedRotation = mapFromEntries(item.issuedRotation, 'issuedRotation')
       record.certificates = mapFromEntries(item.certificates, 'certificates')
       record.rotations = mapFromEntries(item.rotations, 'rotations')
+      record.transitionLocks = mapFromEntries(item.transitionLocks || [], 'transitionLocks')
       record.replayGuard = new RelayAbsenceReplayGuard(item.replayGuard)
       tables.set(record.tableKey, record)
     }
     this.bootEpoch = data.bootEpoch
+    if (!Number.isSafeInteger(data.generation) || data.generation < 0) throw new Error('bad persisted generation')
+    this.generation = data.generation
     this.tables = tables
   }
 
   async _save () {
-    await this.persistence.save(this._snapshot())
+    const generation = this.generation + 1
+    await this.persistence.save(this._snapshot(generation))
+    this.generation = generation
   }
 
   _assertStarted () {
@@ -563,6 +733,27 @@ export class RelayAbsenceAuthority {
     const now = this._now()
     if (!Number.isSafeInteger(now) || now < 0) throw new Error('invalid clock')
     return now
+  }
+
+  bindTableLifecycle ({ maxTables, tableActive } = {}) {
+    if (Number.isSafeInteger(maxTables) && maxTables > 0) this.maxTables = maxTables
+    if (typeof tableActive === 'function') {
+      this.tableActive = tableActive
+    }
+  }
+
+  async _probeHealth () {
+    if (this.healthProbe) {
+      return this.healthProbe({
+        relayId: this.relayId,
+        relayBootEpoch: this.bootEpoch,
+        context: this._context
+      })
+    }
+    const node = this._context?.node
+    const swarm = node?.swarm
+    const healthy = this.started && node?.started !== false && swarm?.destroyed !== true
+    return { healthy, discoveryCapable: healthy }
   }
 }
 
@@ -583,11 +774,21 @@ export function createJsonRelayAbsencePersistence (storagePath) {
       const suffix = b4a.alloc(8)
       sodium.randombytes_buf(suffix)
       const tmp = join(dir, basename(storagePath) + '.tmp-' + b4a.toString(suffix, 'hex'))
+      let handle = null
       try {
-        await writeFile(tmp, JSON.stringify(snapshot, null, 2), { encoding: 'utf8', mode: 0o600 })
+        // bare-fs FileHandle intentionally exposes write(), not Node's
+        // FileHandle.writeFile(). Use the common top-level API, then reopen the
+        // completed file solely to establish the durability barrier.
+        await writeFile(tmp, JSON.stringify(snapshot, null, 2), { encoding: 'utf8', flag: 'wx', mode: 0o600 })
+        handle = await open(tmp, 'r+')
+        await handle.sync()
+        await handle.close()
+        handle = null
         try { await chmod(tmp, 0o600) } catch {}
         await rename(tmp, storagePath)
+        await syncDirectory(dir)
       } catch (err) {
+        if (handle) try { await handle.close() } catch {}
         try { await unlink(tmp) } catch {}
         throw err
       }
@@ -604,6 +805,23 @@ export function createMemoryRelayAbsencePersistence (initial = null) {
   }
 }
 
+async function syncDirectory (directory) {
+  let handle = null
+  try {
+    handle = await open(directory, 'r')
+    await handle.sync()
+  } catch (err) {
+    // Windows and some Bare backends cannot open directory handles. The state
+    // file itself is still synced before atomic rename; POSIX additionally
+    // receives the directory durability barrier here.
+    if (!['EACCES', 'EISDIR', 'ENOSYS', 'EPERM'].includes(err?.code)) throw err
+  } finally {
+    if (handle) {
+      await handle.close()
+    }
+  }
+}
+
 function newTableRecord (tableKey) {
   return {
     tableKey,
@@ -617,6 +835,7 @@ function newTableRecord (tableKey) {
     issuedRotation: new Map(),
     certificates: new Map(),
     rotations: new Map(),
+    transitionLocks: new Map(),
     replayGuard: new RelayAbsenceReplayGuard()
   }
 }

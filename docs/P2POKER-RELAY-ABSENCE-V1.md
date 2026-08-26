@@ -8,7 +8,9 @@ coordinator selection, or settlement.
 ## Authority model
 
 - The table Ed25519 key signs the approved relay catalogue and table/service
-  configuration.
+  configuration. Catalogue `operatorId` and `failureDomainId` values are
+  table-authority trusted assertions; this protocol does not independently
+  prove an operator's legal identity or physical failure domain.
 - The active roster contains exactly three approved relay identity keys with
   three distinct operator IDs and three distinct failure-domain IDs.
 - A player signs one short-lived lease per target relay. Every lease binds the
@@ -34,24 +36,38 @@ The public current-roster tuple is:
 (relayRosterSeq, activeRelayRosterHash, relayEpoch)
 ```
 
-The tuple is always accompanied by the three sorted relay IDs. Rotation
-requests name the exact old and new tuples. Only the two surviving current
-members may approve; the relay being removed cannot sign its own replacement.
-The replacement must be present in the signed catalogue, must publish a fresh
-signed health statement with `healthy: true` and `discoveryCapable: true`, and
-must preserve operator/failure-domain independence. Applying a valid rotation
-updates the tuple atomically and clears old-tuple health. Leases, attestations,
-and rotation material from the old epoch then fail closed.
+The tuple is always accompanied by the three sorted relay IDs. The signed
+configuration commits policy `expired-health-priority-v1` and a rotation grace;
+each catalogue entry commits a non-negative `rotationPriority`. A caller cannot
+name either side of a rotation. The request builder deterministically removes
+the current member whose latest verified self-signed health expired plus the
+committed grace (oldest health first, then relay ID), and chooses the highest-
+priority eligible approved standby (then relay ID). The standby must publish a
+fresh signed `healthy` and `discoveryCapable` statement and preserve distinct
+operator and failure-domain assertions against the surviving roster.
+
+Only the two survivors may approve. Each independently verifies and durably
+retains the exact fingerprint of its latest statement from the removed relay.
+For each exact current tuple, every relay durably locks one successor: repeating
+that successor is idempotent, while a competing successor fails closed across
+restart. Applying both survivor approvals updates the tuple atomically and
+clears old-tuple health. No original table host or player must be online to
+complete the transition. Old-epoch leases, attestations, and rotation material
+then fail closed.
 
 ## Restart and replay contract
 
-`RelayAbsenceAuthority` writes an atomic relay-signed state envelope at
-`<relay storage>/poker-relay-absence-state.json`. A successful start increments
-the persisted boot epoch before serving requests. Temporary state files are
-randomly named, owner-only, and removed on failed writes. Per-table/player/session
-lease high-water marks survive the increment, so a player must use both the new
-boot epoch and a higher sequence. A corrupt, foreign-identity, or invalidly
-signed state file aborts authority startup.
+`RelayAbsenceAuthority` writes an atomic relay-signed, monotonically generated
+state envelope at `<relay storage>/poker-relay-absence-state.json`. A write uses
+an owner-only random temporary file, synchronizes it, atomically renames it, and
+synchronizes the containing directory where the runtime supports directory
+handles. Failed writes roll the in-memory mutation back and remove the
+temporary file. A successful start increments the persisted boot epoch and
+invalidates this relay's persisted self-health before serving requests. The
+relay must publish a new internally probed health statement before its new boot
+can participate. Per-table/player/session lease high-water marks and tuple
+transition locks survive the increment. A corrupt, foreign-identity, invalidly
+signed, or non-generated state file aborts authority startup.
 
 Certificate consumers must persist `RelayAbsenceReplayGuard.snapshot()` with
 their own deterministic table state and call `verifyAbsenceCertificate` with
@@ -68,16 +84,16 @@ and stable recursive key ordering for Ed25519 payloads.
 
 | Kind | Signer / purpose |
 | --- | --- |
-| `relay-catalogue` | Table authority approves relay identity/operator/domain tuples. |
-| `absence-config` | Table authority fixes grace, TTLs, catalogue hash, and initial roster tuple. |
+| `relay-catalogue` | Table authority approves relay identity/operator/domain/priority tuples. |
+| `absence-config` | Table authority fixes absence and rotation grace/policy, TTLs, catalogue hash, and initial roster tuple. |
 | `liveness-lease` | Player signs one relay/boot-targeted monotonic lease. |
 | `absence-request` | Deterministic common context and exact grace boundary. |
 | `absence-attestation` | Current relay signs its request and last-lease fingerprints. |
 | `absence-certificate` | Exactly two distinct, context-identical attestations. |
 | `relay-health` | Relay signs short-lived health/discovery and boot epoch. |
-| `relay-rotation-request` | Exact current/next tuples and replacement-health fingerprint. |
+| `relay-rotation-request` | Exact current/next tuples, policy/config, expired removed-health, and replacement-health fingerprints. |
 | `relay-rotation-approval` | One surviving current relay signs the rotation request. |
-| `relay-rotation-certificate` | Exactly both survivor approvals plus replacement health. |
+| `relay-rotation-certificate` | Exactly both survivor approvals plus removed and replacement health. |
 
 Unknown fields are rejected rather than ignored. This prevents a newer or
 ambiguous schema from being partially accepted as v1.
@@ -98,6 +114,7 @@ The `poker` service advertises:
 
 ```text
 configureRelayAbsence        publishRelayHealth
+publishCurrentRelayHealth    getCurrentRelayHealth
 observeRelayHealth           announceLivenessLease
 requestAbsenceAttestation    getAbsenceAttestation
 retainAbsenceCertificate     getAbsenceCertificate
@@ -105,11 +122,17 @@ getRelayRoster               getRelayAbsenceDiagnostics
 approveRelayRotation         applyRelayRotation
 ```
 
-The RPC adapter strips caller-supplied test clocks. Production issuance always
-uses the relay authority clock. Diagnostics contain only `route`, `stage`,
-`reason`, optional `paused`/available count, and an optional certificate
-fingerprint; they never include table keys, sessions, cards, private keys, or
-custody material.
+`publishRelayHealth` is retained as a compatibility name, but rejects caller-
+supplied `healthy` or `discoveryCapable` values. It and
+`publishCurrentRelayHealth` sign only the server's internal availability and
+discovery probe; `getCurrentRelayHealth` reads the current unexpired statement.
+The RPC adapter also strips caller-supplied test clocks. Production issuance
+always uses the relay authority clock. Authority requires signed current health
+for every boot decision; there is no untracked-boot downgrade. Configurations
+are capped and reaped with the Poker service table lifecycle. Diagnostics
+contain only `route`, `stage`, `reason`, optional `paused`/available count, and
+an optional certificate fingerprint; they never include table keys, sessions,
+cards, private keys, or custody material.
 
 ## Downstream vendoring procedure
 
@@ -140,8 +163,9 @@ the repository-wide `test:bare` script uses POSIX `PATH=...` syntax):
 npm run test:relay-absence:bare
 ```
 
-Three real OS-process lifecycle/chaos scenarios (outage/partition, persisted
-restart/stale boot, survivor rotation/convergence):
+Real OS-process lifecycle/chaos scenarios cover outage/partition, persisted
+restart/stale self boot, survivor rotation/convergence, malicious health status
+injection, simultaneous competing replacements, and durable transition locks:
 
 ```powershell
 npm run test:relay-absence:lifecycle-chaos
