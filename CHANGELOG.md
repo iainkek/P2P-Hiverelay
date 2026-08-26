@@ -6,6 +6,24 @@ documented here. Dates in YYYY-MM-DD.
 
 The packages are versioned in lockstep.
 
+## [Unreleased]
+
+### Added
+- **P2Poker relay-certified absence and roster rotation.** A table-authority-
+  signed approved catalogue and service configuration establish an exact
+  three-relay roster. Player-signed, short-lived liveness leases bind the table,
+  hand, membership epoch, player/session, monotonic sequence, roster tuple,
+  target relay boot epoch, grace boundary, nonce, and expiry. Two distinct
+  current-roster relays can attest the same expired lease context after the
+  default 60-second grace; one relay, mixed contexts, stale boot/roster epochs,
+  replay, early issuance, and newer leases fail closed. Relay health is signed
+  and short-lived, persistence retains monotonic high-water marks across a boot
+  epoch increment, and the two surviving relays can atomically rotate an outage
+  only to a signed-catalogue replacement with an independent operator and
+  failure domain. The client verifier is shared by Node and Bare, while Poker
+  service diagnostics expose only stable route/stage/reason labels and artifact
+  fingerprints.
+
 ## [0.24.4] — 2026-08-06
 
 ### Fixed

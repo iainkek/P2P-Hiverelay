@@ -15,6 +15,8 @@
  */
 
 import test from 'brittle'
+import b4a from 'b4a'
+import sodium from 'sodium-universal'
 import { isBare, runtime } from 'which-runtime'
 
 test('bare: suite is genuinely executing under the Bare runtime', (t) => {
@@ -61,3 +63,72 @@ test('bare: accept-mode resolver is deterministic under Bare', async (t) => {
     t.is(relay._resolveAcceptMode(), expect, `acceptMode ${acceptMode} resolves to ${expect}`)
   }
 })
+
+test('bare: relay absence client verifier and restart-safe authority share the Node wire schema', async (t) => {
+  const {
+    createLivenessLease,
+    createSignedAbsenceConfig,
+    createSignedRelayCatalogue,
+    verifyLivenessLease
+  } = await import('p2p-hiverelay-client/relay-absence.js')
+  const {
+    RelayAbsenceAuthority,
+    createMemoryRelayAbsencePersistence
+  } = await import('p2p-hiverelay/core/relay-absence-authority.js')
+  const table = bareKeyPair(80)
+  const player = bareKeyPair(81)
+  const relays = [bareKeyPair(82), bareKeyPair(83), bareKeyPair(84)]
+  const now = Date.now()
+  const catalogue = createSignedRelayCatalogue({
+    catalogueSeq: 0,
+    relays: relays.map((relay, index) => ({
+      relayId: bareKeyHex(relay),
+      operatorId: 'bare-operator-' + index,
+      failureDomainId: 'bare-domain-' + index
+    })),
+    issuedAt: now,
+    expiresAt: now + 120_000,
+    nonce: '81'.repeat(32)
+  }, table, { now })
+  const config = createSignedAbsenceConfig({
+    relayIds: relays.map(bareKeyHex),
+    issuedAt: now,
+    expiresAt: now + 120_000,
+    nonce: '82'.repeat(32)
+  }, table, catalogue, { now })
+  const persistence = createMemoryRelayAbsencePersistence()
+  const authority = new RelayAbsenceAuthority({ keyPair: relays[0], persistence, now: () => now })
+  await authority.start()
+  t.ok((await authority.configure({ config, catalogue })).ok, 'signed table configuration verifies under Bare')
+  const lease = createLivenessLease({
+    tableKey: config.tableKey,
+    handId: 1,
+    membershipEpoch: 1,
+    playerId: bareKeyHex(player),
+    sessionId: '83'.repeat(32),
+    leaseSeq: 0,
+    relayRosterSeq: config.relayRosterSeq,
+    activeRelayRosterHash: config.activeRelayRosterHash,
+    relayEpoch: config.relayEpoch,
+    relayId: bareKeyHex(relays[0]),
+    relayBootEpoch: authority.bootEpoch,
+    graceMs: config.graceMs,
+    issuedAt: now,
+    expiresAt: now + 10_000,
+    nonce: '84'.repeat(32)
+  }, player, { now })
+  t.ok(verifyLivenessLease(lease, { now }).ok, 'client verifier accepts the exact signed lease under Bare')
+  t.ok((await authority.acceptLease({ lease })).ok, 'relay authority persists the same lease under Bare')
+  await authority.stop()
+})
+
+function bareKeyPair (byte) {
+  const publicKey = b4a.alloc(sodium.crypto_sign_PUBLICKEYBYTES)
+  const secretKey = b4a.alloc(sodium.crypto_sign_SECRETKEYBYTES)
+  sodium.crypto_sign_seed_keypair(publicKey, secretKey, b4a.alloc(sodium.crypto_sign_SEEDBYTES, byte))
+  return { publicKey, secretKey }
+}
+
+function bareKeyHex (keyPair) {
+  return b4a.toString(keyPair.publicKey, 'hex')
+}
