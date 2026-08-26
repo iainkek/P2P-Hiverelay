@@ -122,6 +122,7 @@ large Maps are allocated or state is rewritten:
 | artifact bytes | `32768` | Caps any canonical signed object before hashing or verification. |
 | artifact depth | `12` | Prevents adversarial recursive canonicalization. |
 | retained entries per artifact map | `8` | Bounds each of the five certificate/approval/rotation retention maps. |
+| consumed absence contexts | `256` | Retains terminal replay facts for the table lifetime; capacity fails closed and wire expiry never silently re-authorizes one. |
 | lease streams per table | `128` | Bounds both active leases and non-evicting sequence high-water entries. |
 | persisted bytes per table | `2097152` | Caps each complete serialized table before hydration or save. |
 | persisted bytes per relay | `16777216` | Caps the signed state envelope and the filesystem read before JSON parsing. |
@@ -146,6 +147,14 @@ their own deterministic table state and call `verifyAbsenceCertificate` with
 omit consumption, but it must still supply the signed catalogue, authoritative
 current roster tuple, and fresh signed relay-health statements. Stale boot
 epochs fail closed.
+
+For deterministic replay of an already accepted signed fact, consumers pass
+`allowExpired: true` together with the archived roster, catalogue, and config.
+That mode verifies the historical signatures and exact context without
+consulting mutable latest-boot health. Live admission omits `allowExpired` and
+continues to require fresh healthy discovery-capable signer boots. Replay-guard
+entries are not expired by the certificate TTL; reaching the bounded capacity
+fails closed until the owning deterministic table history is retired.
 
 ## Exact wire kinds
 

@@ -524,7 +524,8 @@ export function createAbsenceCertificate (request, attestations, opts = {}) {
 export function verifyAbsenceCertificate (certificate, opts = {}) {
   try {
     const roster = relayRosterTuple(opts.roster)
-    const catalogueCheck = verifyRelayCatalogue(opts.catalogue, { now: opts.now })
+    const historicalReplay = opts.allowExpired === true
+    const catalogueCheck = verifyRelayCatalogue(opts.catalogue, { now: opts.now, allowExpired: historicalReplay })
     if (!catalogueCheck.ok) throw new Error(catalogueCheck.reason)
     const catalogue = catalogueCheck.catalogue
     if (catalogue.tableKey !== roster.tableKey) throw new Error('catalogue table mismatch')
@@ -535,7 +536,11 @@ export function verifyAbsenceCertificate (certificate, opts = {}) {
     const verifyOpts = {
       ...opts,
       roster,
-      requireRelayHealth: true
+      // Live acceptance is bound to the newest fresh healthy boot. Historical
+      // replay instead verifies the already-signed fact against its archived
+      // roster/catalogue and must not change when a relay later restarts.
+      relayHealth: historicalReplay ? undefined : opts.relayHealth,
+      requireRelayHealth: !historicalReplay
     }
     exactObject(certificate, CERTIFICATE_KEYS, CERTIFICATE_KEYS, 'absence certificate')
     common(certificate, RELAY_ABSENCE_KINDS.CERTIFICATE)
@@ -1076,7 +1081,7 @@ export function normalizeRotationRequest (request, opts = {}) {
           catalogue,
           out.removeRelayId,
           opts.relayHealth,
-          { now }
+          { now, allowExpired: opts.allowExpired }
         )
         if (replacement.relayId !== out.replacementRelayId) throw new Error('non-deterministic replacement')
         if (artifactFingerprint(replacement.health) !== out.replacementHealthFingerprint) {
@@ -1201,7 +1206,8 @@ export function verifyRotationCertificate (certificate, opts = {}) {
     exactObject(certificate, ROTATION_CERTIFICATE_KEYS, ROTATION_CERTIFICATE_KEYS, 'rotation certificate')
     common(certificate, RELAY_ABSENCE_KINDS.ROTATION_CERTIFICATE)
     const roster = relayRosterTuple(opts.roster)
-    const catalogueCheck = verifyRelayCatalogue(opts.catalogue, { now: opts.now })
+    const historicalReplay = opts.allowExpired === true
+    const catalogueCheck = verifyRelayCatalogue(opts.catalogue, { now: opts.now, allowExpired: historicalReplay })
     if (!catalogueCheck.ok) throw new Error(catalogueCheck.reason)
     const catalogue = catalogueCheck.catalogue
     validateRosterIndependence(roster.relayIds, catalogue)
@@ -1212,12 +1218,15 @@ export function verifyRotationCertificate (certificate, opts = {}) {
       ...opts,
       roster,
       catalogue,
-      requireRelayHealth: true
+      relayHealth: historicalReplay ? undefined : opts.relayHealth,
+      removalEvidence: historicalReplay ? undefined : opts.removalEvidence,
+      requireRelayHealth: !historicalReplay
     }
     const request = normalizeRotationRequest(certificate.request, verifyOpts)
     const removedHealthCheck = verifyRelayRemovalEvidence(certificate.removedHealth, {
       now: opts.now,
-      roster
+      roster,
+      allowExpired: historicalReplay
     })
     if (!removedHealthCheck.ok) throw new Error(removedHealthCheck.reason)
     const removedHealth = removedHealthCheck.evidence
@@ -1229,23 +1238,31 @@ export function verifyRotationCertificate (certificate, opts = {}) {
     if (integerOption(opts.now, Date.now()) < removedHealth.expiresAt + request.rotationGraceMs) {
       throw new Error('rotation grace not elapsed')
     }
-    const authoritativeRemoved = selectExpiredRelayEvidence(roster, opts.relayHealth, {
-      now: integerOption(opts.now, Date.now()),
-      rotationGraceMs: request.rotationGraceMs,
-      removalEvidence: opts.removalEvidence
-    })
-    if (!authoritativeRemoved || artifactFingerprint(authoritativeRemoved) !== artifactFingerprint(removedHealth)) {
-      throw new Error('removed health evidence is not authoritative')
+    if (!historicalReplay) {
+      const authoritativeRemoved = selectExpiredRelayEvidence(roster, opts.relayHealth, {
+        now: integerOption(opts.now, Date.now()),
+        rotationGraceMs: request.rotationGraceMs,
+        removalEvidence: opts.removalEvidence
+      })
+      if (!authoritativeRemoved || artifactFingerprint(authoritativeRemoved) !== artifactFingerprint(removedHealth)) {
+        throw new Error('removed health evidence is not authoritative')
+      }
     }
-    const replacementHealthCheck = verifyRelayHealth(certificate.replacementHealth, { now: opts.now, roster })
+    const replacementHealthCheck = verifyRelayHealth(certificate.replacementHealth, {
+      now: opts.now,
+      roster,
+      allowExpired: historicalReplay
+    })
     if (!replacementHealthCheck.ok) throw new Error(replacementHealthCheck.reason)
     const replacementHealth = replacementHealthCheck.artifact
     if (replacementHealth.relayId !== request.replacementRelayId || replacementHealth.tableKey !== request.tableKey) throw new Error('replacement health context mismatch')
     if (!replacementHealth.healthy || !replacementHealth.discoveryCapable) throw new Error('replacement is not healthy and discovery-capable')
     if (artifactFingerprint(replacementHealth) !== request.replacementHealthFingerprint) throw new Error('replacement health fingerprint mismatch')
-    const replacementBoot = bootEpochFor(opts.relayHealth, replacementHealth.relayId, verifyOpts)
-    if (replacementBoot == null) throw new Error('relay health required')
-    if (replacementHealth.relayBootEpoch !== replacementBoot) throw new Error('stale relay boot epoch')
+    if (!historicalReplay) {
+      const replacementBoot = bootEpochFor(opts.relayHealth, replacementHealth.relayId, verifyOpts)
+      if (replacementBoot == null) throw new Error('relay health required')
+      if (replacementHealth.relayBootEpoch !== replacementBoot) throw new Error('stale relay boot epoch')
+    }
     if (!Array.isArray(certificate.approvals) || certificate.approvals.length !== RELAY_ABSENCE_QUORUM) throw new Error('rotation requires exactly two approvals')
     const approvals = certificate.approvals.map(item => {
       const checked = verifyRotationApproval(item, verifyOpts)
@@ -1316,22 +1333,25 @@ export class RelayAbsenceReplayGuard {
   consume (fingerprint, expiresAt, now = Date.now()) {
     fingerprint = hexBytes(fingerprint, 32, 'fingerprint')
     expiresAt = uint(expiresAt, 'expiresAt')
-    this.prune(now)
     if (this._used.has(fingerprint)) return false
+    // Terminal facts are deterministic history, not short-lived network
+    // credentials. Never silently evict them merely because their wire TTL
+    // elapsed; bounded capacity fails closed until the owning table state
+    // deliberately retires a context.
     if (this._used.size >= this.maxEntries) throw new Error('replay guard capacity exceeded')
     this._used.set(fingerprint, expiresAt)
     return true
   }
 
   has (fingerprint, now = Date.now()) {
-    this.prune(now)
     return this._used.has(String(fingerprint).toLowerCase())
   }
 
   prune (now = Date.now()) {
-    for (const [fingerprint, expiresAt] of this._used) {
-      if (expiresAt < now) this._used.delete(fingerprint)
-    }
+    // Kept as a compatibility no-op. Wire expiry is not authorization to
+    // forget a deterministic terminal fact. The owning table retires the
+    // whole guard when its signed history is no longer addressable.
+    return 0
   }
 
   snapshot () {

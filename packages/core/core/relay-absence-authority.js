@@ -16,6 +16,7 @@ import {
   RELAY_ABSENCE_DEFAULT_HEALTH_TTL_MS,
   RELAY_ABSENCE_CLOCK_SKEW_MS,
   RELAY_ABSENCE_MAX_CATALOGUE_RELAYS,
+  RELAY_ABSENCE_MAX_REPLAY_ENTRIES,
   RELAY_ABSENCE_PROTOCOL_VERSION,
   RelayAbsenceReplayGuard,
   absenceContextFingerprint,
@@ -188,12 +189,12 @@ export class RelayAbsenceAuthority {
       if (!sameRoster(existing.roster, checked.roster)) return diagnostic('configure', 'roster', 'rotation-certificate-required', { paused: true })
     }
     const before = this._stateData()
-    const record = existing || newTableRecord(next.tableKey, this.maxRetained)
+    const record = existing || newTableRecord(next.tableKey)
     record.config = next
     record.catalogue = checked.catalogue
     record.roster = existing ? existing.roster : checked.roster
     this.tables.set(next.tableKey, record)
-    const saved = await this._commitOrRollback(before, 'configure')
+    const saved = await this._commitOrRollback(before, 'configure', next.tableKey)
     if (!saved.ok) return saved
     return { ok: true, configured: true, roster: record.roster, relayBootEpoch: this.bootEpoch }
   }
@@ -232,7 +233,7 @@ export class RelayAbsenceAuthority {
     record.record.healthIssuedAtHighWater = issuedAt
     record.record.relayHealth.set(this.relayId, health)
     record.record.relayHealthEquivocations.delete(this.relayId)
-    const saved = await this._commitOrRollback(before, 'relay-health')
+    const saved = await this._commitOrRollback(before, 'relay-health', health.tableKey)
     if (!saved.ok) return saved
     return { ok: true, health }
   }
@@ -293,7 +294,7 @@ export class RelayAbsenceAuthority {
           evidence
         })
         record.removalEvidence.set(health.relayId, evidence)
-        const saved = await this._commitOrRollback(before, 'relay-health-equivocation')
+        const saved = await this._commitOrRollback(before, 'relay-health-equivocation', tableKey)
         if (!saved.ok) return saved
         return diagnostic('relay-health', 'sequence', 'relay-health-equivocation', { paused: true })
       }
@@ -301,7 +302,7 @@ export class RelayAbsenceAuthority {
     const before = this._stateData()
     record.relayHealth.set(health.relayId, health)
     record.relayHealthEquivocations.delete(health.relayId)
-    const saved = await this._commitOrRollback(before, 'relay-health')
+    const saved = await this._commitOrRollback(before, 'relay-health', tableKey)
     if (!saved.ok) return saved
     return { ok: true, relayId: health.relayId, relayBootEpoch: health.relayBootEpoch }
   }
@@ -349,7 +350,7 @@ export class RelayAbsenceAuthority {
     const before = this._stateData()
     record.leaseHighWater.set(key, lease.leaseSeq)
     record.leases.set(key, lease)
-    const saved = await this._commitOrRollback(before, 'liveness-lease')
+    const saved = await this._commitOrRollback(before, 'liveness-lease', tableKey)
     if (!saved.ok) return saved
     return {
       ok: true,
@@ -394,6 +395,9 @@ export class RelayAbsenceAuthority {
         })
       }
     }
+    if (record.issuedAbsence.size >= this.maxRetained) {
+      return diagnostic('absence', 'issuance', 'issuance-capacity', { paused: true })
+    }
     const key = leaseStreamKey(request)
     const lease = record.leases.get(key)
     if (!lease) return diagnostic('absence', 'lease', 'current-boot-lease-required', { paused: true })
@@ -421,8 +425,7 @@ export class RelayAbsenceAuthority {
     }
     const before = this._stateData()
     record.issuedAbsence.set(requestFingerprint, { expiresAt: request.expiresAt, attestation })
-    trimMap(record.issuedAbsence, this.maxRetained)
-    const saved = await this._commitOrRollback(before, 'absence-issuance')
+    const saved = await this._commitOrRollback(before, 'absence-issuance', tableKey)
     if (!saved.ok) return saved
     return { ok: true, attestation, requestFingerprint }
   }
@@ -464,7 +467,7 @@ export class RelayAbsenceAuthority {
     const before = this._stateData({ replayOverride: new Map([[tableKey, beforeGuard]]) })
     record.certificates.set(checked.fingerprint, checked.certificate)
     trimMap(record.certificates, this.maxRetained)
-    const saved = await this._commitOrRollback(before, 'absence-certificate')
+    const saved = await this._commitOrRollback(before, 'absence-certificate', tableKey)
     if (!saved.ok) return saved
     return { ok: true, certificateFingerprint: checked.fingerprint }
   }
@@ -599,7 +602,7 @@ export class RelayAbsenceAuthority {
       lockedAt: now
     })
     trimMap(record.issuedRotation, this.maxRetained)
-    const saved = await this._commitOrRollback(before, 'rotation-approval')
+    const saved = await this._commitOrRollback(before, 'rotation-approval', tableKey)
     if (!saved.ok) return saved
     return { ok: true, approval, request, requestFingerprint }
   }
@@ -611,14 +614,6 @@ export class RelayAbsenceAuthority {
     const tableKey = String(args.certificate?.request?.tableKey || '').toLowerCase()
     const existingRecord = this.tables.get(tableKey)
     if (!existingRecord) return diagnostic('relay-roster', 'rotation-apply', 'no-such-table', { paused: true })
-    const selfArtifacts = [
-      args.certificate?.removedHealth,
-      args.certificate?.replacementHealth,
-      ...(Array.isArray(args.certificate?.approvals) ? args.certificate.approvals : [])
-    ].filter(item => item?.relayId === this.relayId)
-    if (selfArtifacts.some(item => item.relayBootEpoch !== this.bootEpoch)) {
-      return diagnostic('relay-roster', 'rotation-certificate', 'stale-relay-boot-epoch', { paused: true })
-    }
     let tupleKey
     let successorFingerprint
     try {
@@ -635,6 +630,16 @@ export class RelayAbsenceAuthority {
     if (existingLock && requestedNext && existingRecord.roster.relayRosterSeq === requestedNext.nextRelayRosterSeq &&
         existingRecord.roster.activeRelayRosterHash === requestedNext.nextActiveRelayRosterHash &&
         existingRecord.roster.relayEpoch === requestedNext.nextRelayEpoch) {
+      const retained = existingLock.certificateFingerprint
+        ? existingRecord.rotations.get(existingLock.certificateFingerprint)
+        : null
+      let exactReplay = false
+      try {
+        exactReplay = !!retained && artifactFingerprint(args.certificate) === artifactFingerprint(retained)
+      } catch {}
+      if (!exactReplay) {
+        return diagnostic('relay-roster', 'rotation-apply', 'invalid-idempotent-certificate', { paused: true })
+      }
       return {
         ok: true,
         roster: existingRecord.roster,
@@ -647,6 +652,9 @@ export class RelayAbsenceAuthority {
     const record = recordResult.record
     const checked = verifyRotationCertificate(args.certificate, {
       now,
+      // Applying an already quorum-signed rotation is deterministic historical
+      // replay. A survivor restart must not strand it on the prior roster.
+      allowExpired: true,
       roster: record.roster,
       catalogue: record.catalogue,
       config: record.config,
@@ -703,7 +711,7 @@ export class RelayAbsenceAuthority {
     record.relayHealthEquivocations = new Map()
     record.removalEvidence = successorEvidence
     trimMap(record.rotations, this.maxRetained)
-    const saved = await this._commitOrRollback(before, 'rotation-apply')
+    const saved = await this._commitOrRollback(before, 'rotation-apply', tableKey)
     if (!saved.ok) return saved
     return { ok: true, roster: checked.roster, certificateFingerprint: checked.fingerprint }
   }
@@ -754,9 +762,13 @@ export class RelayAbsenceAuthority {
     return { ok: true, record }
   }
 
-  async _commitOrRollback (before, stage) {
+  async _commitOrRollback (before, stage, tableKey = null) {
     try {
       this._prune()
+      if (tableKey && !this.tables.has(String(tableKey).toLowerCase())) {
+        this._hydrateData(before)
+        return diagnostic('relay-absence', stage, 'table-expired-during-commit', { paused: true })
+      }
       await this._save()
       return { ok: true }
     } catch (err) {
@@ -795,7 +807,6 @@ export class RelayAbsenceAuthority {
       for (const [key, item] of record.issuedAbsence) if (item.expiresAt < now) record.issuedAbsence.delete(key)
       for (const [key, item] of record.issuedRotation) if (item.expiresAt < now) record.issuedRotation.delete(key)
       for (const [key, certificate] of record.certificates) if (certificate.request.expiresAt < now) record.certificates.delete(key)
-      record.replayGuard.prune(now)
       pruneExpiredTransitionRequests(record, now)
       trimMap(record.transitionLocks, this.maxRetained)
     }
@@ -880,7 +891,7 @@ export class RelayAbsenceAuthority {
       if (!checked.ok) throw new Error('bad persisted absence config: ' + checked.reason)
       const roster = relayRosterTuple(item.roster)
       if (roster.tableKey !== checked.config.tableKey) throw new Error('bad persisted roster table')
-      const record = newTableRecord(checked.config.tableKey, this.maxRetained)
+      const record = newTableRecord(checked.config.tableKey)
       record.config = checked.config
       record.catalogue = checked.catalogue
       record.roster = roster
@@ -933,7 +944,7 @@ export class RelayAbsenceAuthority {
       record.rotations = mapFromEntries(item.rotations, 'rotations')
       record.transitionLocks = mapFromEntries(item.transitionLocks, 'transitionLocks')
       for (const [tupleKey, lock] of record.transitionLocks) validateTransitionLock(tupleKey, lock)
-      record.replayGuard = new RelayAbsenceReplayGuard(item.replayGuard, { maxEntries: this.maxRetained })
+      record.replayGuard = new RelayAbsenceReplayGuard(item.replayGuard, { maxEntries: RELAY_ABSENCE_MAX_REPLAY_ENTRIES })
       if (tables.has(record.tableKey)) throw new Error('duplicate persisted table')
       tables.set(record.tableKey, record)
     }
@@ -1080,7 +1091,7 @@ async function syncDirectory (directory) {
   }
 }
 
-function newTableRecord (tableKey, maxRetained = RELAY_ABSENCE_MAX_RETAINED) {
+function newTableRecord (tableKey) {
   return {
     tableKey,
     config: null,
@@ -1097,7 +1108,7 @@ function newTableRecord (tableKey, maxRetained = RELAY_ABSENCE_MAX_RETAINED) {
     certificates: new Map(),
     rotations: new Map(),
     transitionLocks: new Map(),
-    replayGuard: new RelayAbsenceReplayGuard(undefined, { maxEntries: maxRetained })
+    replayGuard: new RelayAbsenceReplayGuard(undefined, { maxEntries: RELAY_ABSENCE_MAX_REPLAY_ENTRIES })
   }
 }
 

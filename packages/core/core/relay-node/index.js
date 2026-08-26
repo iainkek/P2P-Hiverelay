@@ -2087,6 +2087,10 @@ export class RelayNode extends EventEmitter {
       if (this._repairInterval) { clearInterval(this._repairInterval); this._repairInterval = null }
       if (this._custodyExpiryInterval) { clearInterval(this._custodyExpiryInterval); this._custodyExpiryInterval = null }
       if (this._serviceSupervisionInterval) { clearInterval(this._serviceSupervisionInterval); this._serviceSupervisionInterval = null }
+      if (this.router) { try { await this.router.stop() } catch (_) {} this.router = null }
+      if (this.serviceProtocol) { try { this.serviceProtocol.destroy() } catch (_) {} this.serviceProtocol = null }
+      this._serviceContext = null
+      if (this.serviceRegistry) { try { await this.serviceRegistry.stopAll() } catch (_) {} this.serviceRegistry = null }
       if (this.seedingRegistry) { try { await this.seedingRegistry.stop() } catch (_) {} this.seedingRegistry = null }
       if (this.settlementInterval) { clearInterval(this.settlementInterval); this.settlementInterval = null }
       if (this.holesailTransport) { try { await this.holesailTransport.stop() } catch (_) {} this.holesailTransport = null }

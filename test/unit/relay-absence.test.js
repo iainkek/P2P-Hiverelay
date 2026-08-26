@@ -97,6 +97,24 @@ test('relay absence: every 2-of-3 combination verifies and terminal replay fails
     'replay',
     'another valid signer pair cannot replay the same semantic absence context'
   )
+  const historicalNow = Math.max(request.expiresAt, f.catalogue.expiresAt, f.config.expiresAt) + 1
+  const laterBootHealth = health.map((statement, index) => createRelayHealth({
+    ...f.roster,
+    relayBootEpoch: f.authorities[index].bootEpoch + 1,
+    issuedAt: historicalNow,
+    expiresAt: historicalNow + 30_000,
+    nonce: `${80 + index}`.repeat(32)
+  }, f.relays[index], { now: historicalNow }))
+  const historicalGuard = new RelayAbsenceReplayGuard()
+  const historicalOpts = {
+    ...verifyOpts(f, laterBootHealth),
+    now: historicalNow,
+    allowExpired: true,
+    replayGuard: historicalGuard,
+    consume: true
+  }
+  t.ok(verifyAbsenceCertificate(certificate, historicalOpts).ok, 'archived signed history survives catalogue expiry and later relay boots')
+  t.is(verifyAbsenceCertificate(certificate, historicalOpts).reason, 'replay', 'expired terminal history remains consumed and cannot replay')
   t.is(RELAY_ABSENCE_VERSION_MANIFEST.reviewedBaseCommit.slice(0, 7), '53a4ceb')
   t.is(RELAY_ABSENCE_VERSION_MANIFEST.artifactVersion, '1.2.1', 'public manifest identifies the hardened persistence revision')
   t.is(new PokerApp().manifest().version, RELAY_ABSENCE_VERSION_MANIFEST.pokerServiceManifestVersion, 'public manifest matches the Poker service revision')
@@ -112,6 +130,8 @@ test('relay absence replay hydration is strict, versioned, duplicate-safe, and f
   const valid = guard.snapshot()
   t.is(valid.version, RELAY_ABSENCE_REPLAY_GUARD_VERSION, 'snapshot carries an explicit replay schema version')
   t.ok(new RelayAbsenceReplayGuard(valid).has(fingerprint, START), 'valid replay state hydrates exactly')
+  guard.prune(START + 20_000)
+  t.ok(guard.has(fingerprint, START + 20_000), 'wire expiry cannot silently retire a consumed terminal fact')
 
   for (const [name, snapshot, pattern] of [
     ['partial', { version: RELAY_ABSENCE_REPLAY_GUARD_VERSION }, /fields/],
@@ -339,6 +359,40 @@ test('relay rotation: surviving 2-of-3 atomically activates an approved independ
   t.is(verified.roster.relayRosterSeq, f.roster.relayRosterSeq + 1)
   t.is(verified.roster.relayEpoch, f.roster.relayEpoch + 1)
 
+  const historicalNow = Math.max(request.expiresAt, f.catalogue.expiresAt, f.config.expiresAt) + 1
+  const laterBootHealth = health.map((statement, index) => {
+    const relayIndex = f.relayIds.indexOf(statement.relayId)
+    return createRelayHealth({
+      ...f.roster,
+      relayBootEpoch: statement.relayBootEpoch + 1,
+      issuedAt: historicalNow,
+      expiresAt: historicalNow + 30_000,
+      nonce: `${90 + index}`.repeat(32)
+    }, f.relays[relayIndex], { now: historicalNow })
+  })
+  t.ok(verifyRotationCertificate(certificate, {
+    now: historicalNow,
+    allowExpired: true,
+    roster: f.roster,
+    catalogue: f.catalogue,
+    config: f.config,
+    relayHealth: laterBootHealth
+  }).ok, 'archived rotation remains valid after expiry and newer relay boots')
+
+  const restartIndex = f.authorities.findIndex(authority => approvals.some(approval => approval.relayId === authority.relayId))
+  const oldBoot = f.authorities[restartIndex].bootEpoch
+  await f.authorities[restartIndex].stop()
+  const restarted = new RelayAbsenceAuthority({
+    keyPair: f.relays[restartIndex],
+    persistence: f.persistences[restartIndex],
+    now: () => f.clock.now,
+    healthProbe: healthyProbe,
+    tableMember: tableMemberFor(f)
+  })
+  await restarted.start()
+  f.authorities[restartIndex] = restarted
+  t.is(restarted.bootEpoch, oldBoot + 1, 'survivor restart advances its local boot before applying the signed rotation')
+
   const staleLease = makeLeases(f, { leaseSeq: 0 })[0]
   for (const authority of f.authorities) {
     const applied = await authority.applyRotation({ certificate })
@@ -346,6 +400,13 @@ test('relay rotation: surviving 2-of-3 atomically activates an approved independ
     t.alike(applied.roster, verified.roster)
   }
   t.is((await f.authorities[0].acceptLease({ lease: staleLease })).reason, 'stale-roster-epoch')
+  const forgedIdempotent = clone(certificate)
+  forgedIdempotent.approvals[0].signature = '00'.repeat(64)
+  t.is(
+    (await f.authorities[0].applyRotation({ certificate: forgedIdempotent })).reason,
+    'invalid-idempotent-certificate',
+    'matching successor fields cannot bypass exact retained-certificate verification'
+  )
   t.is((await f.authorities[0].applyRotation({ certificate })).idempotent, true, 'the locked successor is idempotent after activation')
 
   f.roster = verified.roster
@@ -879,6 +940,25 @@ test('relay authority: failed durable writes roll back, generations stay monoton
   t.is((await authority.rosterStatus({ tableKey: firstTable.config.tableKey })).reason, 'poker-table-inactive')
   await authority.stop()
   t.is(backing.snapshot().tables.length, 0, 'stopped Poker table state is reaped before persistence')
+})
+
+test('relay authority rejects a mutation when the table expires during an asynchronous probe', async t => {
+  const f = await fixture()
+  const authority = f.authorities[0]
+  const persistence = f.persistences[0]
+  const durableBefore = persistence.snapshot()
+
+  f.clock.now = f.config.expiresAt - 1
+  authority.healthProbe = async () => {
+    f.clock.now = f.config.expiresAt + 1
+    return { healthy: true, discoveryCapable: true }
+  }
+
+  const result = await authority.createHealth({ tableKey: f.config.tableKey })
+  t.is(result.reason, 'table-expired-during-commit', 'expiry crossing cannot report a successful mutation')
+  t.ok(authority.tables.has(f.config.tableKey), 'the rejected mutation restores the exact pre-mutation table state')
+  t.alike(persistence.snapshot(), durableBefore, 'the rejected mutation never advances durable state')
+  await stopAll(f)
 })
 
 test('relay absence diagnostics are intentionally redacted', async t => {
