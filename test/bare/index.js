@@ -87,11 +87,13 @@ test('bare: relay absence health probe requires running, live, flushed server di
 
 test('bare: relay absence client verifier and restart-safe authority share the Node wire schema', async (t) => {
   const {
+    RELAY_ABSENCE_VERSION_MANIFEST,
     createLivenessLease,
     createSignedAbsenceConfig,
     createSignedRelayCatalogue,
     verifyLivenessLease
   } = await import('p2p-hiverelay-client/relay-absence.js')
+  t.is(RELAY_ABSENCE_VERSION_MANIFEST.artifactVersion, '1.2.0', 'Bare public client sees the removal-evidence manifest')
   const {
     RelayAbsenceAuthority,
     createMemoryRelayAbsencePersistence
@@ -119,7 +121,12 @@ test('bare: relay absence client verifier and restart-safe authority share the N
     nonce: '82'.repeat(32)
   }, table, catalogue, { now })
   const persistence = createMemoryRelayAbsencePersistence()
-  const authority = new RelayAbsenceAuthority({ keyPair: relays[0], persistence, now: () => now })
+  const authority = new RelayAbsenceAuthority({
+    keyPair: relays[0],
+    persistence,
+    now: () => now,
+    tableMember: (_tableKey, playerId) => playerId === bareKeyHex(player)
+  })
   await authority.start()
   t.ok((await authority.configure({ config, catalogue })).ok, 'signed table configuration verifies under Bare')
   const lease = createLivenessLease({

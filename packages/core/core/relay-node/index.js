@@ -87,6 +87,7 @@ import { hashHex } from '../custody-signing.js'
 // Used to validate the index-room pointer published by the sidecar.
 const Z32_KEY_RE = /^[ybndrfg8ejkmcpqxot1uwisza345h769]{52}$/
 const RELAY_ABSENCE_MONITOR_MAX_AGE_MS = 60_000
+const RELAY_ABSENCE_DISCOVERY_PROBE_MAX_AGE_MS = 10_000
 
 const DEFAULT_CONFIG = {
   productProfile: 'relay-core',
@@ -619,6 +620,7 @@ export class RelayNode extends EventEmitter {
     this._epochDiscoveryTopics = new Map()
     this._relayDiscovery = null
     this._relayDiscoveryFlushed = false
+    this._relayDiscoveryFlushedAt = 0
     this._relayAbsenceStopping = false
     this.running = false
   }
@@ -925,6 +927,7 @@ export class RelayNode extends EventEmitter {
     if (this.running) return
     this._relayDiscovery = null
     this._relayDiscoveryFlushed = false
+    this._relayDiscoveryFlushedAt = 0
     this._relayAbsenceStopping = false
 
     // Fresh lifecycle scope — every loop / handler that participates in
@@ -1248,6 +1251,7 @@ export class RelayNode extends EventEmitter {
       startups.push(relayDiscoveryFlush)
       await Promise.all(startups)
       this._relayDiscoveryFlushed = (await relayDiscoveryFlush) && this._hasRelayServerAnnouncement()
+      this._relayDiscoveryFlushedAt = this._relayDiscoveryFlushed ? Date.now() : 0
 
       if (this.config.transports && this.config.transports.websocket) {
         this.wsTransport = new WebSocketTransport({
@@ -4409,9 +4413,33 @@ export class RelayNode extends EventEmitter {
     const now = Date.now()
     if (!this.running || this._relayAbsenceStopping) return relayAbsenceHealth(false, 'relay-not-running', now)
     if (!this.swarm || this.swarm.destroyed === true) return relayAbsenceHealth(false, 'swarm-unavailable', now)
-    if (!this._hasRelayServerAnnouncement()) return relayAbsenceHealth(false, 'discovery-announce-not-joined', now)
-    if (!this._relayDiscoveryFlushed) {
-      try { this._relayDiscoveryFlushed = await this._flushDhtForStartup() } catch { this._relayDiscoveryFlushed = false }
+    if (!this._hasRelayServerAnnouncement()) {
+      this._relayDiscoveryFlushed = false
+      this._relayDiscoveryFlushedAt = 0
+      return relayAbsenceHealth(false, 'discovery-announce-not-joined', now)
+    }
+    const discoveryProbeFresh = this._relayDiscoveryFlushed &&
+      Number.isSafeInteger(this._relayDiscoveryFlushedAt) &&
+      this._relayDiscoveryFlushedAt > 0 &&
+      this._relayDiscoveryFlushedAt <= now &&
+      now - this._relayDiscoveryFlushedAt <= RELAY_ABSENCE_DISCOVERY_PROBE_MAX_AGE_MS
+    if (!discoveryProbeFresh) {
+      try {
+        this._relayDiscoveryFlushed = (await this._flushDhtForStartup()) && this._hasRelayServerAnnouncement()
+      } catch {
+        this._relayDiscoveryFlushed = false
+      }
+      this._relayDiscoveryFlushedAt = this._relayDiscoveryFlushed ? Date.now() : 0
+    }
+    if (!this.running || this._relayAbsenceStopping) {
+      this._relayDiscoveryFlushed = false
+      this._relayDiscoveryFlushedAt = 0
+      return relayAbsenceHealth(false, 'relay-not-running', now)
+    }
+    if (!this.swarm || this.swarm.destroyed === true) {
+      this._relayDiscoveryFlushed = false
+      this._relayDiscoveryFlushedAt = 0
+      return relayAbsenceHealth(false, 'swarm-unavailable', now)
     }
     if (!this._relayDiscoveryFlushed) return relayAbsenceHealth(false, 'discovery-announce-not-flushed', now)
     const monitor = this.healthMonitor
@@ -4460,6 +4488,7 @@ export class RelayNode extends EventEmitter {
     if (!this.running) return
     this._relayAbsenceStopping = true
     this._relayDiscoveryFlushed = false
+    this._relayDiscoveryFlushedAt = 0
 
     // Cancellation contract: fire the abort signal FIRST and drain every
     // fire-and-forget that participates in the LifecycleScope before

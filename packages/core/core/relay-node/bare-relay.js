@@ -83,6 +83,8 @@ import { Federation } from '../federation.js'
 // Minimal HTTP surface — bare-http1
 import { BareHttpServer } from './bare-http-server.js'
 
+const RELAY_ABSENCE_DISCOVERY_PROBE_MAX_AGE_MS = 10_000
+
 // Simple log helper — Bare has no pino, use plain console.
 // Bare doesn't expose `process` as a global; guard env lookup.
 const env = (typeof globalThis.process !== 'undefined' && globalThis.process.env) ||
@@ -146,6 +148,7 @@ export class BareRelay extends EventEmitter {
     this._epochDiscoveryTimer = null
     this._epochDiscoveryTopics = new Map()
     this._relayDiscoveryFlushed = false
+    this._relayDiscoveryFlushedAt = 0
     this._relayAbsenceStopping = false
     this.federation = null
     // BareRelay has no operator TUI for the review queue; we still expose
@@ -186,8 +189,30 @@ export class BareRelay extends EventEmitter {
     const now = Date.now()
     if (!this.running || this._relayAbsenceStopping) return relayAbsenceHealth(false, 'relay-not-running', now)
     if (!this.swarm || this.swarm.destroyed === true) return relayAbsenceHealth(false, 'swarm-unavailable', now)
-    if (!this._hasRelayServerAnnouncement()) return relayAbsenceHealth(false, 'discovery-announce-not-joined', now)
-    if (!this._relayDiscoveryFlushed) this._relayDiscoveryFlushed = await this._flushRelayDiscovery()
+    if (!this._hasRelayServerAnnouncement()) {
+      this._relayDiscoveryFlushed = false
+      this._relayDiscoveryFlushedAt = 0
+      return relayAbsenceHealth(false, 'discovery-announce-not-joined', now)
+    }
+    const discoveryProbeFresh = this._relayDiscoveryFlushed &&
+      Number.isSafeInteger(this._relayDiscoveryFlushedAt) &&
+      this._relayDiscoveryFlushedAt > 0 &&
+      this._relayDiscoveryFlushedAt <= now &&
+      now - this._relayDiscoveryFlushedAt <= RELAY_ABSENCE_DISCOVERY_PROBE_MAX_AGE_MS
+    if (!discoveryProbeFresh) {
+      this._relayDiscoveryFlushed = (await this._flushRelayDiscovery()) && this._hasRelayServerAnnouncement()
+      this._relayDiscoveryFlushedAt = this._relayDiscoveryFlushed ? Date.now() : 0
+    }
+    if (!this.running || this._relayAbsenceStopping) {
+      this._relayDiscoveryFlushed = false
+      this._relayDiscoveryFlushedAt = 0
+      return relayAbsenceHealth(false, 'relay-not-running', now)
+    }
+    if (!this.swarm || this.swarm.destroyed === true) {
+      this._relayDiscoveryFlushed = false
+      this._relayDiscoveryFlushedAt = 0
+      return relayAbsenceHealth(false, 'swarm-unavailable', now)
+    }
     if (!this._relayDiscoveryFlushed) return relayAbsenceHealth(false, 'discovery-announce-not-flushed', now)
     return relayAbsenceHealth(true, 'ok', now)
   }
@@ -219,6 +244,7 @@ export class BareRelay extends EventEmitter {
   async start () {
     if (this.running) throw new Error('already running')
     this._relayDiscoveryFlushed = false
+    this._relayDiscoveryFlushedAt = 0
     this._relayAbsenceStopping = false
 
     log.info('BareRelay starting…')
@@ -444,6 +470,7 @@ export class BareRelay extends EventEmitter {
 
     // Bound flush — don't hang indefinitely if no peers
     this._relayDiscoveryFlushed = (await this._flushRelayDiscovery()) && this._hasRelayServerAnnouncement()
+    this._relayDiscoveryFlushedAt = this._relayDiscoveryFlushed ? Date.now() : 0
 
     // 9. Replay any previously-seeded apps from the registry
     if (this.config.enableSeeding) {
@@ -467,6 +494,7 @@ export class BareRelay extends EventEmitter {
     if (!this.running) return
     this._relayAbsenceStopping = true
     this._relayDiscoveryFlushed = false
+    this._relayDiscoveryFlushedAt = 0
     log.info('BareRelay stopping…')
 
     if (this._epochDiscoveryTimer) { clearInterval(this._epochDiscoveryTimer); this._epochDiscoveryTimer = null }

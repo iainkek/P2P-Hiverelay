@@ -45,12 +45,18 @@ Concretely the relay provides:
    the signed 60-second grace boundary. The resulting certificate is a liveness
    fact, never a fold/check/muck/refund decision. Signed short-lived health
    statements bind relay boot epochs; a surviving 2-of-3 quorum may atomically
-   rotate an outage to an approved independent replacement. Fewer than two
+   rotate an outage to an approved independent replacement. The transition
+   durably retains signed activation/removal evidence, so a replacement that
+   stops before first successor-roster health and a relay that equivocates then
+   stops remain removable without treating silence as proof. Fewer than two
    healthy relays returns a named paused result and never lowers the threshold.
    `getRelayAbsenceHealth` signs positive only from the runtime-owned live
    swarm, flushed server-discovery announcement, and fresh Node health monitor;
-   callers cannot supply status. Catalogue operator and failure-domain labels
-   remain table-authority assertions, not independently verified identities.
+   callers cannot supply status, and historical discovery success expires and
+   is re-probed. Lease streams are allocated only for a current table writer;
+   authenticated RPC identity is bound when available. Catalogue operator and
+   failure-domain labels remain table-authority assertions, not independently
+   verified identities.
 
 Control changes publish on the exact service topic
 `poker/control/<tableKey>`. Consumers feature-detect `createAuthorized`,
@@ -197,7 +203,8 @@ without WS, persistence without the verifier, etc.
      replayEntries (for persistence adapters)
 - ✅ Relay-certified absence: signed short-lived leases, restart-safe sequence
      high-water marks and boot epochs, exact 2-of-3 certificates, signed relay
-     health, approved independent roster rotation, and redacted diagnostics
+     health, durable activation/removal evidence, approved independent roster
+     rotation, exact downstream gameplay-context binding, and redacted diagnostics
 - ✅ HTTP adapter: list, create, state, log, move
 - ✅ Arbitration: 3 poker dispute types, pluggable verifier
 - ✅ Seeding manifest: `lifetime` hint

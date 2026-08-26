@@ -32,11 +32,11 @@ export const RELAY_ABSENCE_MAX_CATALOGUE_TTL_MS = 30 * 24 * 60 * 60 * 1000
 // downstream consumer must additionally pin the reviewed feature commit.
 export const RELAY_ABSENCE_VERSION_MANIFEST = Object.freeze({
   artifact: 'p2poker-relay-absence',
-  artifactVersion: '1.1.0',
+  artifactVersion: '1.2.0',
   protocolDomain: RELAY_ABSENCE_DOMAIN,
   protocolVersion: RELAY_ABSENCE_PROTOCOL_VERSION,
   hiveRelayPackageVersion: '0.24.4',
-  pokerServiceManifestVersion: '0.4.1',
+  pokerServiceManifestVersion: '0.4.2',
   reviewedBaseCommit: '53a4ceb2941e677ba1195b7f264f20b20a655dc3',
   clientEntry: 'p2p-hiverelay-client/relay-absence.js',
   relayEntry: 'p2p-hiverelay/core/relay-absence-authority.js',
@@ -48,6 +48,8 @@ export const RELAY_ABSENCE_VERSION_MANIFEST = Object.freeze({
     'absence-attestation',
     'absence-certificate',
     'relay-health',
+    'relay-activation-proof',
+    'relay-removal-evidence',
     'relay-rotation-request',
     'relay-rotation-approval',
     'relay-rotation-certificate'
@@ -63,6 +65,8 @@ export const RELAY_ABSENCE_KINDS = Object.freeze({
   ATTESTATION: 'absence-attestation',
   CERTIFICATE: 'absence-certificate',
   HEALTH: 'relay-health',
+  ACTIVATION_PROOF: 'relay-activation-proof',
+  REMOVAL_EVIDENCE: 'relay-removal-evidence',
   ROTATION_REQUEST: 'relay-rotation-request',
   ROTATION_APPROVAL: 'relay-rotation-approval',
   ROTATION_CERTIFICATE: 'relay-rotation-certificate'
@@ -80,6 +84,8 @@ const REQUEST_KEYS = [...COMMON_KEYS, 'tableKey', 'handId', 'membershipEpoch', '
 const ATTESTATION_KEYS = [...COMMON_KEYS, 'request', 'requestFingerprint', 'relayId', 'relayBootEpoch', 'lastLeaseFingerprint', 'issuedAt', 'expiresAt', 'signature']
 const CERTIFICATE_KEYS = [...COMMON_KEYS, 'request', 'attestations', 'fingerprint']
 const HEALTH_KEYS = [...COMMON_KEYS, 'tableKey', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'relayId', 'relayBootEpoch', 'healthy', 'discoveryCapable', 'issuedAt', 'expiresAt', 'nonce', 'signature']
+const ACTIVATION_PROOF_KEYS = [...COMMON_KEYS, 'request', 'catalogue', 'config', 'replacementHealth', 'approvals', 'fingerprint']
+const REMOVAL_EVIDENCE_KEYS = [...COMMON_KEYS, 'evidenceType', 'tableKey', 'relayRosterSeq', 'activeRelayRosterHash', 'relayEpoch', 'relayId', 'relayBootEpoch', 'observedAt', 'expiresAt', 'artifacts', 'fingerprint']
 const ROTATION_REQUEST_KEYS = [...COMMON_KEYS, 'tableKey', 'currentRelayRosterSeq', 'currentActiveRelayRosterHash', 'currentRelayEpoch', 'removeRelayId', 'replacementRelayId', 'nextRelayRosterSeq', 'nextActiveRelayRosterHash', 'nextRelayEpoch', 'nextRelayIds', 'configFingerprint', 'rotationPolicy', 'rotationGraceMs', 'removedHealthFingerprint', 'removedHealthExpiresAt', 'replacementHealthFingerprint', 'issuedAt', 'expiresAt', 'nonce']
 const ROTATION_APPROVAL_KEYS = [...COMMON_KEYS, 'request', 'requestFingerprint', 'relayId', 'relayBootEpoch', 'issuedAt', 'expiresAt', 'signature']
 const ROTATION_CERTIFICATE_KEYS = [...COMMON_KEYS, 'request', 'removedHealth', 'replacementHealth', 'approvals', 'fingerprint']
@@ -527,6 +533,7 @@ export function verifyAbsenceCertificate (certificate, opts = {}) {
     exactObject(certificate, CERTIFICATE_KEYS, CERTIFICATE_KEYS, 'absence certificate')
     common(certificate, RELAY_ABSENCE_KINDS.CERTIFICATE)
     const request = normalizeAbsenceRequest(certificate.request, verifyOpts)
+    if (opts.expectedContext != null) assertExpectedAbsenceContext(request, opts.expectedContext)
     if (!Array.isArray(certificate.attestations)) throw new Error('attestations must be an array')
     if (certificate.attestations.length !== RELAY_ABSENCE_QUORUM) throw new Error('certificate requires exactly two attestations')
     const attestations = certificate.attestations.map(item => {
@@ -679,6 +686,251 @@ export function evaluateRelayQuorum ({ roster, relayHealth, catalogue, now = Dat
   }
 }
 
+/**
+ * Compact, non-recursive proof that both surviving relays authorized a roster
+ * transition and that every member of the successor roster produced a signed
+ * artifact during that transition. It deliberately omits the prior removal
+ * evidence: this proof establishes successor activation, not a second route
+ * for re-authorizing the prior removal.
+ */
+export function createRelayActivationProof (request, replacementHealth, approvals, opts = {}) {
+  const artifact = {
+    domain: RELAY_ABSENCE_DOMAIN,
+    version: RELAY_ABSENCE_PROTOCOL_VERSION,
+    kind: RELAY_ABSENCE_KINDS.ACTIVATION_PROOF,
+    request,
+    catalogue: opts.catalogue,
+    config: opts.config,
+    replacementHealth,
+    approvals: Array.isArray(approvals)
+      ? approvals.slice().sort((a, b) => String(a?.relayId || '').localeCompare(String(b?.relayId || '')))
+      : approvals,
+    fingerprint: ''
+  }
+  artifact.fingerprint = artifactFingerprint({ ...artifact, fingerprint: undefined })
+  const checked = verifyRelayActivationProof(artifact, opts)
+  return checked.ok ? checked.proof : checked
+}
+
+export function verifyRelayActivationProof (proof, opts = {}) {
+  try {
+    return { ok: true, ...normalizeRelayActivationProof(proof, opts) }
+  } catch (err) {
+    return failResult('relay-roster', 'activation-proof', reasonFromError(err), {
+      certificateFingerprint: safeFingerprint(proof),
+      paused: true
+    })
+  }
+}
+
+export function normalizeRelayActivationProof (proof, opts = {}) {
+  exactObject(proof, ACTIVATION_PROOF_KEYS, ACTIVATION_PROOF_KEYS, 'relay activation proof')
+  common(proof, RELAY_ABSENCE_KINDS.ACTIVATION_PROOF)
+  const now = integerOption(opts.now, Date.now())
+  const catalogueCheck = verifyRelayCatalogue(proof.catalogue, { now, allowExpired: true })
+  if (!catalogueCheck.ok) throw new Error(catalogueCheck.reason)
+  const catalogue = catalogueCheck.catalogue
+  const configCheck = verifyAbsenceConfig(proof.config, { catalogue, now, allowExpired: true })
+  if (!configCheck.ok) throw new Error(configCheck.reason)
+  const config = configCheck.config
+  const priorRoster = priorRosterForRotation(proof.request, catalogue)
+  const request = normalizeRotationRequest(proof.request, {
+    now,
+    allowExpired: true,
+    roster: priorRoster,
+    catalogue,
+    config
+  })
+  const replacementCheck = verifyRelayHealth(proof.replacementHealth, {
+    now,
+    allowExpired: true,
+    roster: priorRoster
+  })
+  if (!replacementCheck.ok) throw new Error(replacementCheck.reason)
+  const replacementHealth = replacementCheck.artifact
+  if (replacementHealth.relayId !== request.replacementRelayId ||
+      artifactFingerprint(replacementHealth) !== request.replacementHealthFingerprint ||
+      !replacementHealth.healthy || !replacementHealth.discoveryCapable) {
+    throw new Error('activation replacement health mismatch')
+  }
+  if (!Array.isArray(proof.approvals) || proof.approvals.length !== RELAY_ABSENCE_QUORUM) {
+    throw new Error('activation proof requires exactly two approvals')
+  }
+  const approvals = proof.approvals.map(item => {
+    const checked = verifyRotationApproval(item, {
+      now,
+      allowExpired: true,
+      roster: priorRoster,
+      catalogue,
+      config,
+      requireRelayHealth: false
+    })
+    if (!checked.ok) throw new Error(checked.reason)
+    if (checked.artifact.requestFingerprint !== artifactFingerprint(request)) throw new Error('mixed rotation contexts')
+    return checked.artifact
+  }).sort((a, b) => a.relayId.localeCompare(b.relayId))
+  const survivors = priorRoster.relayIds.filter(id => id !== request.removeRelayId).sort()
+  if (stable(approvals.map(item => item.relayId)) !== stable(survivors)) throw new Error('activation proof requires surviving relay quorum')
+  const normalized = {
+    domain: RELAY_ABSENCE_DOMAIN,
+    version: RELAY_ABSENCE_PROTOCOL_VERSION,
+    kind: RELAY_ABSENCE_KINDS.ACTIVATION_PROOF,
+    request,
+    catalogue,
+    config,
+    replacementHealth,
+    approvals,
+    fingerprint: hexBytes(proof.fingerprint, 32, 'fingerprint')
+  }
+  const expectedFingerprint = artifactFingerprint({ ...normalized, fingerprint: undefined })
+  if (normalized.fingerprint !== expectedFingerprint) throw new Error('activation proof fingerprint mismatch')
+  const roster = relayRosterTuple({
+    tableKey: request.tableKey,
+    relayRosterSeq: request.nextRelayRosterSeq,
+    activeRelayRosterHash: request.nextActiveRelayRosterHash,
+    relayEpoch: request.nextRelayEpoch,
+    relayIds: request.nextRelayIds
+  })
+  return { proof: deepFreeze(normalized), roster }
+}
+
+export function createHealthRemovalEvidence (health, opts = {}) {
+  const checked = verifyRelayHealth(health, { ...opts, allowExpired: true })
+  if (!checked.ok) throw new Error('invalid removal health: ' + checked.reason)
+  const item = checked.artifact
+  return buildRelayRemovalEvidence('health-expiry', opts.roster, item.relayId, item.relayBootEpoch, item.issuedAt, item.expiresAt, [item], opts)
+}
+
+export function createHealthEquivocationEvidence (statements, opts = {}) {
+  if (!Array.isArray(statements) || statements.length !== 2) throw new Error('health equivocation requires exactly two statements')
+  const checked = statements.map(statement => {
+    const result = verifyRelayHealth(statement, { ...opts, allowExpired: true })
+    if (!result.ok) throw new Error('invalid equivocation health: ' + result.reason)
+    return result.artifact
+  }).sort((a, b) => artifactFingerprint(a).localeCompare(artifactFingerprint(b)))
+  const [a, b] = checked
+  if (a.relayId !== b.relayId || a.relayBootEpoch !== b.relayBootEpoch || a.issuedAt !== b.issuedAt ||
+      artifactFingerprint(a) === artifactFingerprint(b)) {
+    throw new Error('health statements are not an equivocation')
+  }
+  // A relay can produce arbitrarily many statements at one position. Waiting
+  // through the protocol maximum TTL is conservative even if a third, unseen
+  // conflicting statement used a later expiry than these two.
+  const expiresAt = a.issuedAt + RELAY_ABSENCE_DEFAULT_HEALTH_TTL_MS
+  return buildRelayRemovalEvidence('health-equivocation', opts.roster, a.relayId, a.relayBootEpoch, a.issuedAt, expiresAt, checked, opts)
+}
+
+export function createRotationBaselineEvidence (activationProof, relayId, opts = {}) {
+  const checked = verifyRelayActivationProof(activationProof, opts)
+  if (!checked.ok) throw new Error('invalid relay activation proof: ' + checked.reason)
+  const roster = relayRosterTuple(opts.roster || checked.roster)
+  if (!sameRosterTuple(roster, checked.roster)) throw new Error('activation proof roster mismatch')
+  relayId = keyHex(relayId, 'relayId')
+  if (!roster.relayIds.includes(relayId)) throw new Error('activation relay is not current')
+  const artifact = activationMemberArtifact(checked.proof, relayId)
+  return buildRelayRemovalEvidence(
+    'rotation-baseline',
+    roster,
+    relayId,
+    artifact.relayBootEpoch,
+    artifact.issuedAt,
+    artifact.expiresAt,
+    [checked.proof],
+    opts
+  )
+}
+
+export function verifyRelayRemovalEvidence (evidence, opts = {}) {
+  try {
+    return { ok: true, evidence: normalizeRelayRemovalEvidence(evidence, opts) }
+  } catch (err) {
+    return failResult('relay-roster', 'removal-evidence', reasonFromError(err), {
+      certificateFingerprint: safeFingerprint(evidence),
+      paused: true
+    })
+  }
+}
+
+export function normalizeRelayRemovalEvidence (evidence, opts = {}) {
+  exactObject(evidence, REMOVAL_EVIDENCE_KEYS, REMOVAL_EVIDENCE_KEYS, 'relay removal evidence')
+  common(evidence, RELAY_ABSENCE_KINDS.REMOVAL_EVIDENCE)
+  const roster = relayRosterTuple(opts.roster)
+  const evidenceType = identifier(evidence.evidenceType, 'evidenceType')
+  if (!['health-expiry', 'health-equivocation', 'rotation-baseline'].includes(evidenceType)) {
+    throw new Error('unsupported removal evidence type')
+  }
+  if (!Array.isArray(evidence.artifacts)) throw new Error('removal evidence artifacts must be an array')
+  let relayId
+  let relayBootEpoch
+  let observedAt
+  let expiresAt
+  let artifacts
+  if (evidenceType === 'health-expiry') {
+    if (evidence.artifacts.length !== 1) throw new Error('health removal evidence requires one artifact')
+    const checked = verifyRelayHealth(evidence.artifacts[0], { ...opts, roster, allowExpired: true })
+    if (!checked.ok) throw new Error(checked.reason)
+    artifacts = [checked.artifact]
+    relayId = checked.artifact.relayId
+    relayBootEpoch = checked.artifact.relayBootEpoch
+    observedAt = checked.artifact.issuedAt
+    expiresAt = checked.artifact.expiresAt
+  } else if (evidenceType === 'health-equivocation') {
+    if (evidence.artifacts.length !== 2) throw new Error('health equivocation evidence requires two artifacts')
+    artifacts = evidence.artifacts.map(item => {
+      const checked = verifyRelayHealth(item, { ...opts, roster, allowExpired: true })
+      if (!checked.ok) throw new Error(checked.reason)
+      return checked.artifact
+    }).sort((a, b) => artifactFingerprint(a).localeCompare(artifactFingerprint(b)))
+    const [a, b] = artifacts
+    if (a.relayId !== b.relayId || a.relayBootEpoch !== b.relayBootEpoch || a.issuedAt !== b.issuedAt ||
+        artifactFingerprint(a) === artifactFingerprint(b)) {
+      throw new Error('health statements are not an equivocation')
+    }
+    relayId = a.relayId
+    relayBootEpoch = a.relayBootEpoch
+    observedAt = a.issuedAt
+    expiresAt = a.issuedAt + RELAY_ABSENCE_DEFAULT_HEALTH_TTL_MS
+  } else {
+    if (evidence.artifacts.length !== 1) throw new Error('rotation baseline evidence requires one activation proof')
+    const checked = verifyRelayActivationProof(evidence.artifacts[0], opts)
+    if (!checked.ok) throw new Error(checked.reason)
+    if (!sameRosterTuple(roster, checked.roster)) throw new Error('activation proof roster mismatch')
+    relayId = keyHex(evidence.relayId, 'relayId')
+    if (!roster.relayIds.includes(relayId)) throw new Error('activation relay is not current')
+    const memberArtifact = activationMemberArtifact(checked.proof, relayId)
+    relayBootEpoch = memberArtifact.relayBootEpoch
+    observedAt = memberArtifact.issuedAt
+    expiresAt = memberArtifact.expiresAt
+    artifacts = [checked.proof]
+  }
+  const normalized = {
+    domain: RELAY_ABSENCE_DOMAIN,
+    version: RELAY_ABSENCE_PROTOCOL_VERSION,
+    kind: RELAY_ABSENCE_KINDS.REMOVAL_EVIDENCE,
+    evidenceType,
+    tableKey: keyHex(evidence.tableKey, 'tableKey'),
+    relayRosterSeq: uint(evidence.relayRosterSeq, 'relayRosterSeq'),
+    activeRelayRosterHash: hexBytes(evidence.activeRelayRosterHash, 32, 'activeRelayRosterHash'),
+    relayEpoch: uint(evidence.relayEpoch, 'relayEpoch'),
+    relayId,
+    relayBootEpoch,
+    observedAt,
+    expiresAt,
+    artifacts,
+    fingerprint: hexBytes(evidence.fingerprint, 32, 'fingerprint')
+  }
+  assertRosterContext(normalized, roster)
+  if (normalized.relayId !== keyHex(evidence.relayId, 'relayId') ||
+      normalized.relayBootEpoch !== positiveUint(evidence.relayBootEpoch, 'relayBootEpoch') ||
+      normalized.observedAt !== uint(evidence.observedAt, 'observedAt') ||
+      normalized.expiresAt !== uint(evidence.expiresAt, 'expiresAt')) {
+    throw new Error('removal evidence boundary mismatch')
+  }
+  const expectedFingerprint = artifactFingerprint({ ...normalized, fingerprint: undefined })
+  if (normalized.fingerprint !== expectedFingerprint) throw new Error('removal evidence fingerprint mismatch')
+  return deepFreeze(normalized)
+}
+
 export function createRotationRequest (fields, opts = {}) {
   const now = integerOption(opts.now, Date.now())
   const roster = relayRosterTuple(fields?.roster)
@@ -698,12 +950,13 @@ export function createRotationRequest (fields, opts = {}) {
     throw new Error('caller-selected rotation is forbidden')
   }
   const relayHealth = Array.isArray(fields?.relayHealth) ? fields.relayHealth : []
-  const removedHealth = selectExpiredRelayHealth(roster, relayHealth, {
+  const removedEvidence = selectExpiredRelayEvidence(roster, relayHealth, {
     now,
-    rotationGraceMs: config.rotationGraceMs
+    rotationGraceMs: config.rotationGraceMs,
+    removalEvidence: fields?.removalEvidence
   })
-  if (!removedHealth) throw new Error('expired removed-relay health evidence required')
-  const removeRelayId = removedHealth.relayId
+  if (!removedEvidence) throw new Error('expired removed-relay health evidence required')
+  const removeRelayId = removedEvidence.relayId
   const replacementRelayId = deterministicReplacementRelayId(roster, catalogue, removeRelayId)
   const replacementHealth = latestVerifiedHealth(relayHealth, replacementRelayId, { now, roster })
   if (!replacementHealth || replacementHealth.expiresAt < now || !replacementHealth.healthy || !replacementHealth.discoveryCapable) {
@@ -729,14 +982,21 @@ export function createRotationRequest (fields, opts = {}) {
     configFingerprint: artifactFingerprint(config),
     rotationPolicy: config.rotationPolicy,
     rotationGraceMs: config.rotationGraceMs,
-    removedHealthFingerprint: artifactFingerprint(removedHealth),
-    removedHealthExpiresAt: removedHealth.expiresAt,
+    removedHealthFingerprint: artifactFingerprint(removedEvidence),
+    removedHealthExpiresAt: removedEvidence.expiresAt,
     replacementHealthFingerprint: artifactFingerprint(replacementHealth),
     issuedAt: fields?.issuedAt ?? now,
     expiresAt: fields?.expiresAt ?? (now + RELAY_ABSENCE_DEFAULT_CERTIFICATE_TTL_MS),
     nonce: fields?.nonce ?? randomHex(32)
   }
-  return normalizeRotationRequest(request, { now, roster, catalogue, config, relayHealth })
+  return normalizeRotationRequest(request, {
+    now,
+    roster,
+    catalogue,
+    config,
+    relayHealth,
+    removalEvidence: fields?.removalEvidence
+  })
 }
 
 export function verifyRotationRequest (request, opts = {}) {
@@ -829,13 +1089,14 @@ export function normalizeRotationRequest (request, opts = {}) {
   if (artifactFingerprint(config) !== out.configFingerprint || config.rotationPolicy !== out.rotationPolicy ||
       config.rotationGraceMs !== out.rotationGraceMs) throw new Error('rotation policy mismatch')
   if (opts.roster && Array.isArray(opts.relayHealth)) {
-    const removedHealth = selectExpiredRelayHealth(relayRosterTuple(opts.roster), opts.relayHealth, {
+    const removedEvidence = selectExpiredRelayEvidence(relayRosterTuple(opts.roster), opts.relayHealth, {
       now,
-      rotationGraceMs: config.rotationGraceMs
+      rotationGraceMs: config.rotationGraceMs,
+      removalEvidence: opts.removalEvidence
     })
-    if (!removedHealth || removedHealth.relayId !== out.removeRelayId ||
-        removedHealth.expiresAt !== out.removedHealthExpiresAt ||
-        artifactFingerprint(removedHealth) !== out.removedHealthFingerprint) {
+    if (!removedEvidence || removedEvidence.relayId !== out.removeRelayId ||
+        removedEvidence.expiresAt !== out.removedHealthExpiresAt ||
+        artifactFingerprint(removedEvidence) !== out.removedHealthFingerprint) {
       throw new Error('removed health evidence is not authoritative')
     }
   }
@@ -899,6 +1160,9 @@ export function normalizeRotationApproval (approval, opts = {}) {
 }
 
 export function createRotationCertificate (request, removedHealth, replacementHealth, approvals, opts = {}) {
+  const removedEvidence = removedHealth?.kind === RELAY_ABSENCE_KINDS.REMOVAL_EVIDENCE
+    ? normalizeRelayRemovalEvidence(removedHealth, opts)
+    : createHealthRemovalEvidence(removedHealth, opts)
   const sortedApprovals = Array.isArray(approvals)
     ? approvals.slice().sort((a, b) => String(a?.relayId || '').localeCompare(String(b?.relayId || '')))
     : approvals
@@ -907,7 +1171,7 @@ export function createRotationCertificate (request, removedHealth, replacementHe
     version: RELAY_ABSENCE_PROTOCOL_VERSION,
     kind: RELAY_ABSENCE_KINDS.ROTATION_CERTIFICATE,
     request,
-    removedHealth,
+    removedHealth: removedEvidence,
     replacementHealth,
     approvals: sortedApprovals,
     fingerprint: ''
@@ -936,13 +1200,12 @@ export function verifyRotationCertificate (certificate, opts = {}) {
       requireRelayHealth: true
     }
     const request = normalizeRotationRequest(certificate.request, verifyOpts)
-    const removedHealthCheck = verifyRelayHealth(certificate.removedHealth, {
+    const removedHealthCheck = verifyRelayRemovalEvidence(certificate.removedHealth, {
       now: opts.now,
-      roster,
-      allowExpired: true
+      roster
     })
     if (!removedHealthCheck.ok) throw new Error(removedHealthCheck.reason)
-    const removedHealth = removedHealthCheck.artifact
+    const removedHealth = removedHealthCheck.evidence
     if (removedHealth.relayId !== request.removeRelayId || removedHealth.tableKey !== request.tableKey ||
         removedHealth.expiresAt !== request.removedHealthExpiresAt ||
         artifactFingerprint(removedHealth) !== request.removedHealthFingerprint) {
@@ -951,9 +1214,10 @@ export function verifyRotationCertificate (certificate, opts = {}) {
     if (integerOption(opts.now, Date.now()) < removedHealth.expiresAt + request.rotationGraceMs) {
       throw new Error('rotation grace not elapsed')
     }
-    const authoritativeRemoved = selectExpiredRelayHealth(roster, opts.relayHealth, {
+    const authoritativeRemoved = selectExpiredRelayEvidence(roster, opts.relayHealth, {
       now: integerOption(opts.now, Date.now()),
-      rotationGraceMs: request.rotationGraceMs
+      rotationGraceMs: request.rotationGraceMs,
+      removalEvidence: opts.removalEvidence
     })
     if (!authoritativeRemoved || artifactFingerprint(authoritativeRemoved) !== artifactFingerprint(removedHealth)) {
       throw new Error('removed health evidence is not authoritative')
@@ -1156,6 +1420,25 @@ function assertLeaseMatchesRequest (lease, request) {
   if (lease.issuedAt !== request.leaseIssuedAt || lease.expiresAt !== request.leaseExpiresAt) throw new Error('lease/request boundary mismatch')
 }
 
+function assertExpectedAbsenceContext (request, expected) {
+  exactObject(
+    expected,
+    ['tableKey', 'handId', 'membershipEpoch', 'playerId', 'sessionId'],
+    ['tableKey', 'handId', 'membershipEpoch', 'playerId', 'sessionId'],
+    'expected gameplay context'
+  )
+  const normalized = {
+    tableKey: keyHex(expected.tableKey, 'expected tableKey'),
+    handId: uint(expected.handId, 'expected handId'),
+    membershipEpoch: uint(expected.membershipEpoch, 'expected membershipEpoch'),
+    playerId: keyHex(expected.playerId, 'expected playerId'),
+    sessionId: hexBytes(expected.sessionId, 32, 'expected sessionId')
+  }
+  for (const key of Object.keys(normalized)) {
+    if (request[key] !== normalized[key]) throw new Error('expected gameplay context mismatch')
+  }
+}
+
 function assertRosterContext (value, rosterValue) {
   const roster = relayRosterTuple(rosterValue)
   if (value.tableKey !== roster.tableKey) throw new Error('wrong table')
@@ -1230,6 +1513,77 @@ function deterministicReplacementRelayId (roster, catalogue, removeRelayId) {
   return candidates[0].relayId
 }
 
+function priorRosterForRotation (request, catalogue) {
+  const tableKey = keyHex(request?.tableKey, 'tableKey')
+  const removeRelayId = keyHex(request?.removeRelayId, 'removeRelayId')
+  const replacementRelayId = keyHex(request?.replacementRelayId, 'replacementRelayId')
+  const nextRelayIds = normalizeRelayIds(request?.nextRelayIds)
+  if (!nextRelayIds.includes(replacementRelayId) || nextRelayIds.includes(removeRelayId)) {
+    throw new Error('rotation membership mismatch')
+  }
+  const relayIds = normalizeRelayIds(nextRelayIds.filter(id => id !== replacementRelayId).concat(removeRelayId))
+  const roster = relayRosterTuple({
+    tableKey,
+    relayRosterSeq: request?.currentRelayRosterSeq,
+    activeRelayRosterHash: request?.currentActiveRelayRosterHash,
+    relayEpoch: request?.currentRelayEpoch,
+    relayIds
+  })
+  if (computeActiveRelayRosterHash(tableKey, relayIds, catalogue) !== roster.activeRelayRosterHash) {
+    throw new Error('active relay roster hash mismatch')
+  }
+  return roster
+}
+
+function activationMemberArtifact (proof, relayId) {
+  relayId = keyHex(relayId, 'relayId')
+  if (relayId === proof.request.replacementRelayId) return proof.replacementHealth
+  const approval = proof.approvals.find(item => item.relayId === relayId)
+  if (!approval) throw new Error('activation member artifact missing')
+  return approval
+}
+
+function buildRelayRemovalEvidence (evidenceType, rosterValue, relayId, relayBootEpoch, observedAt, expiresAt, artifacts, opts = {}) {
+  const roster = relayRosterTuple(rosterValue)
+  const artifact = {
+    domain: RELAY_ABSENCE_DOMAIN,
+    version: RELAY_ABSENCE_PROTOCOL_VERSION,
+    kind: RELAY_ABSENCE_KINDS.REMOVAL_EVIDENCE,
+    evidenceType,
+    tableKey: roster.tableKey,
+    relayRosterSeq: roster.relayRosterSeq,
+    activeRelayRosterHash: roster.activeRelayRosterHash,
+    relayEpoch: roster.relayEpoch,
+    relayId,
+    relayBootEpoch,
+    observedAt,
+    expiresAt,
+    artifacts,
+    fingerprint: ''
+  }
+  artifact.fingerprint = artifactFingerprint({ ...artifact, fingerprint: undefined })
+  return normalizeRelayRemovalEvidence(artifact, { ...opts, roster })
+}
+
+function sameRosterTuple (a, b) {
+  a = relayRosterTuple(a)
+  b = relayRosterTuple(b)
+  return a.tableKey === b.tableKey && a.relayRosterSeq === b.relayRosterSeq &&
+    a.activeRelayRosterHash === b.activeRelayRosterHash && a.relayEpoch === b.relayEpoch &&
+    stable(a.relayIds) === stable(b.relayIds)
+}
+
+function removalEvidencePositionCompare (a, b) {
+  if (a.relayBootEpoch !== b.relayBootEpoch) return a.relayBootEpoch - b.relayBootEpoch
+  return a.observedAt - b.observedAt
+}
+
+function removalEvidenceStrength (evidence) {
+  if (evidence.evidenceType === 'health-equivocation') return 2
+  if (evidence.evidenceType === 'health-expiry') return 1
+  return 0
+}
+
 function latestVerifiedHealth (relayHealth, relayId, opts = {}) {
   return reduceRelayHealth(relayHealth, opts).get(relayId) || null
 }
@@ -1239,14 +1593,47 @@ function healthPositionCompare (a, b) {
   return a.issuedAt - b.issuedAt
 }
 
-function selectExpiredRelayHealth (roster, relayHealth, opts = {}) {
+export function selectExpiredRelayEvidence (roster, relayHealth, opts = {}) {
   roster = relayRosterTuple(roster)
   const now = integerOption(opts.now, Date.now())
   const graceMs = positiveMs(opts.rotationGraceMs, 'rotationGraceMs')
+  const reduced = reduceRelayHealth(relayHealth, { now, roster, allowExpired: true })
+  const retained = new Map()
+  for (const item of Array.isArray(opts.removalEvidence) ? opts.removalEvidence : []) {
+    const checked = verifyRelayRemovalEvidence(item, { now, roster })
+    if (!checked.ok) continue
+    const evidence = checked.evidence
+    const prior = retained.get(evidence.relayId)
+    const position = prior ? removalEvidencePositionCompare(evidence, prior) : 1
+    const samePositionPreference = prior && position === 0
+      ? evidence.expiresAt - prior.expiresAt ||
+        removalEvidenceStrength(evidence) - removalEvidenceStrength(prior) ||
+        prior.fingerprint.localeCompare(evidence.fingerprint)
+      : 0
+    if (!prior || position > 0 || (position === 0 && samePositionPreference > 0)) {
+      retained.set(evidence.relayId, evidence)
+    }
+  }
   const eligible = []
   for (const relayId of roster.relayIds) {
-    const health = latestVerifiedHealth(relayHealth, relayId, { now, roster, allowExpired: true })
-    if (health && now >= health.expiresAt + graceMs) eligible.push(health)
+    const health = reduced.get(relayId)
+    const healthEvidence = health
+      ? createHealthRemovalEvidence(health, { now, roster })
+      : null
+    const retainedEvidence = retained.get(relayId)
+    const position = healthEvidence && retainedEvidence
+      ? removalEvidencePositionCompare(healthEvidence, retainedEvidence)
+      : null
+    // A caller may still have one side of a durable equivocation in its live
+    // health cache. Never let that partial view overwrite the stronger signed
+    // evidence at the same relay position. A genuinely newer signed health does
+    // supersede retained evidence, including an activation baseline.
+    const evidence = !healthEvidence
+      ? retainedEvidence
+      : !retainedEvidence || position > 0 || (position === 0 && retainedEvidence.evidenceType !== 'health-equivocation')
+          ? healthEvidence
+          : retainedEvidence
+    if (evidence && now >= evidence.expiresAt + graceMs) eligible.push(evidence)
   }
   eligible.sort((a, b) => a.expiresAt - b.expiresAt || a.relayId.localeCompare(b.relayId))
   return eligible[0] || null
@@ -1380,6 +1767,7 @@ function reasonFromError (err) {
     ['mixed rotation', 'mixed-context'],
     ['wrong table', 'wrong-table'],
     ['table mismatch', 'wrong-table'],
+    ['expected gameplay context', 'wrong-gameplay-context'],
     ['context mismatch', 'mixed-context'],
     ['boundary mismatch', 'mixed-context'],
     ['stale relay roster', 'stale-roster-epoch'],

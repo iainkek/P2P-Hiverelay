@@ -107,7 +107,7 @@ export class PokerApp extends ServiceProvider {
   manifest () {
     return {
       name: 'poker',
-      version: '0.4.1',
+      version: '0.4.2',
       description: 'Card-blind signed-log substrate for turn-based games',
       capabilities: [
         'createTable', 'submitEntry', 'getLog', 'getState', 'listTables',
@@ -137,13 +137,15 @@ export class PokerApp extends ServiceProvider {
         keyPair: relayKeyPair,
         maxTables: this.maxTables,
         tableActive: tableKey => this._tables.has(tableKey),
+        tableMember: (tableKey, playerId) => this._isTableWriter(tableKey, playerId),
         log: this._log
       })
     }
     if (this.absenceAuthority?.bindTableLifecycle) {
       this.absenceAuthority.bindTableLifecycle({
         maxTables: this.maxTables,
-        tableActive: tableKey => this._tables.has(tableKey)
+        tableActive: tableKey => this._tables.has(tableKey),
+        tableMember: (tableKey, playerId) => this._isTableWriter(tableKey, playerId)
       })
     }
     if (this.absenceAuthority && !this.absenceAuthority.started) await this.absenceAuthority.start(context)
@@ -397,10 +399,10 @@ export class PokerApp extends ServiceProvider {
     return authority.value.observeHealth(stripInjectedClock(args))
   }
 
-  async announceLivenessLease (args) {
+  async announceLivenessLease (args, context) {
     const authority = this._relayAbsence()
     if (!authority.ok) return authority
-    return authority.value.acceptLease(stripInjectedClock(args))
+    return authority.value.acceptLease(withTransportCaller(args, context))
   }
 
   async requestAbsenceAttestation (args) {
@@ -640,6 +642,12 @@ export class PokerApp extends ServiceProvider {
     })
   }
 
+  _isTableWriter (tableKey, playerId) {
+    if (typeof tableKey !== 'string' || typeof playerId !== 'string') return false
+    const record = this._tables.get(tableKey.toLowerCase())
+    return record?.log?.writers?.has(playerId.toLowerCase()) === true
+  }
+
   /**
    * Public descriptor returned from createTable — same shape as listTables
    * entries plus the (opaque) options.
@@ -794,6 +802,14 @@ function stripInjectedClock (args) {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return args
   const safe = { ...args }
   delete safe.now
+  return safe
+}
+
+function withTransportCaller (args, context) {
+  const safe = stripInjectedClock(args)
+  if (!safe || typeof safe !== 'object' || Array.isArray(safe)) return safe
+  delete safe.callerPubkey
+  if (context?.remotePubkey != null) safe.callerPubkey = context.remotePubkey
   return safe
 }
 

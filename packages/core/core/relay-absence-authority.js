@@ -14,12 +14,16 @@ import b4a from 'b4a'
 import sodium from 'sodium-universal'
 import {
   RELAY_ABSENCE_DEFAULT_HEALTH_TTL_MS,
+  RELAY_ABSENCE_CLOCK_SKEW_MS,
   RELAY_ABSENCE_PROTOCOL_VERSION,
   RelayAbsenceReplayGuard,
   absenceContextFingerprint,
   artifactFingerprint,
   createAbsenceAttestation,
+  createHealthEquivocationEvidence,
   createRelayHealth,
+  createRelayActivationProof,
+  createRotationBaselineEvidence,
   createRotationApproval,
   evaluateRelayQuorum,
   hashRelayAbsenceValue,
@@ -27,11 +31,13 @@ import {
   relayRotationSuccessorFingerprint,
   relayRotationTupleKey,
   relayRosterTuple,
+  selectExpiredRelayEvidence,
   verifyAbsenceCertificate,
   verifyAbsenceConfig,
   verifyAbsenceRequest,
   verifyLivenessLease,
   verifyRelayHealth,
+  verifyRelayRemovalEvidence,
   verifyRotationCertificate,
   verifyRotationRequest
 } from './relay-absence.js'
@@ -57,6 +63,7 @@ export class RelayAbsenceAuthority {
       : RELAY_ABSENCE_MAX_LEASE_STREAMS
     this.healthProbe = typeof opts.healthProbe === 'function' ? opts.healthProbe : null
     this.tableActive = typeof opts.tableActive === 'function' ? opts.tableActive : null
+    this.tableMember = typeof opts.tableMember === 'function' ? opts.tableMember : null
     this._now = typeof opts.now === 'function' ? opts.now : Date.now
     this._log = typeof opts.log === 'function' ? opts.log : () => {}
     this.relayId = null
@@ -175,18 +182,29 @@ export class RelayAbsenceAuthority {
     if (!probe || typeof probe.healthy !== 'boolean' || typeof probe.discoveryCapable !== 'boolean') {
       return diagnostic('relay-health', 'probe', 'internal-probe-invalid', { paused: true })
     }
+    const issuedAt = Math.max(now, record.record.healthIssuedAtHighWater + 1)
+    if (issuedAt > now + RELAY_ABSENCE_CLOCK_SKEW_MS) {
+      return diagnostic('relay-health', 'sequence', 'health-clock-capacity', { paused: true })
+    }
     const health = createRelayHealth({
       ...record.record.roster,
       relayId: this.relayId,
       relayBootEpoch: this.bootEpoch,
       healthy: probe.healthy,
       discoveryCapable: probe.discoveryCapable,
-      issuedAt: now,
-      expiresAt: args.expiresAt ?? (now + RELAY_ABSENCE_DEFAULT_HEALTH_TTL_MS),
-      nonce: args.nonce
+      issuedAt,
+      expiresAt: issuedAt + RELAY_ABSENCE_DEFAULT_HEALTH_TTL_MS
     }, this.keyPair, { now })
-    const observed = await this.observeHealth({ health, now }, SERIALIZED)
-    if (!observed.ok) return observed
+    const before = this._stateData()
+    // Commit the ordering high-water and signed statement in one snapshot.
+    // Going through observeHealth() would take its rollback snapshot after
+    // advancing the high-water, making an ambiguous failed rename capable of
+    // forgetting the old durable ordering boundary.
+    record.record.healthIssuedAtHighWater = issuedAt
+    record.record.relayHealth.set(this.relayId, health)
+    record.record.relayHealthEquivocations.delete(this.relayId)
+    const saved = await this._commitOrRollback(before, 'relay-health')
+    if (!saved.ok) return saved
     return { ok: true, health }
   }
 
@@ -229,12 +247,23 @@ export class RelayAbsenceAuthority {
           return { ok: true, relayId: health.relayId, relayBootEpoch: health.relayBootEpoch, observed: false }
         }
         if (equivocation) return diagnostic('relay-health', 'sequence', 'relay-health-equivocation', { paused: true })
+        let evidence
+        try {
+          evidence = createHealthEquivocationEvidence([prior, health], {
+            now,
+            roster: record.roster
+          })
+        } catch (err) {
+          return diagnostic('relay-health', 'sequence', reason(err), { paused: true })
+        }
         const before = this._stateData()
         record.relayHealth.delete(health.relayId)
         record.relayHealthEquivocations.set(health.relayId, {
           relayBootEpoch: health.relayBootEpoch,
-          issuedAt: health.issuedAt
+          issuedAt: health.issuedAt,
+          evidence
         })
+        record.removalEvidence.set(health.relayId, evidence)
         const saved = await this._commitOrRollback(before, 'relay-health-equivocation')
         if (!saved.ok) return saved
         return diagnostic('relay-health', 'sequence', 'relay-health-equivocation', { paused: true })
@@ -267,6 +296,19 @@ export class RelayAbsenceAuthority {
     })
     if (!checked.ok) return diagnostic('liveness-lease', 'verify', checked.reason, { paused: true })
     const lease = checked.artifact
+    if (!this.tableMember) {
+      return diagnostic('liveness-lease', 'membership', 'membership-validator-unavailable', { paused: true })
+    }
+    let currentMember = false
+    try { currentMember = (await this.tableMember(lease.tableKey, lease.playerId)) === true } catch {}
+    if (!currentMember) return diagnostic('liveness-lease', 'membership', 'unknown-table-member', { paused: true })
+    const callerPubkey = normalizedOptionalKey(args.callerPubkey)
+    if (args.callerPubkey != null && !callerPubkey) {
+      return diagnostic('liveness-lease', 'membership', 'bad-caller-identity', { paused: true })
+    }
+    if (callerPubkey && callerPubkey !== lease.playerId) {
+      return diagnostic('liveness-lease', 'membership', 'lease-caller-mismatch', { paused: true })
+    }
     const key = leaseStreamKey(lease)
     const highWater = record.leaseHighWater.get(key)
     if (highWater != null && lease.leaseSeq <= highWater) {
@@ -443,19 +485,25 @@ export class RelayAbsenceAuthority {
       roster: record.roster,
       catalogue: record.catalogue,
       config: record.config,
-      relayHealth
+      relayHealth,
+      removalEvidence: [...record.removalEvidence.values()]
     })
     if (!requestCheck.ok) return requestCheck
     const request = requestCheck.request
     if (!record.roster.relayIds.includes(this.relayId) || request.removeRelayId === this.relayId) {
       return diagnostic('relay-roster', 'rotation-approval', 'not-surviving-relay', { paused: true })
     }
-    const removedHealth = record.relayHealth.get(request.removeRelayId)
-    if (!removedHealth || artifactFingerprint(removedHealth) !== request.removedHealthFingerprint ||
-        removedHealth.expiresAt !== request.removedHealthExpiresAt) {
+    const removedEvidence = selectExpiredRelayEvidence(record.roster, relayHealth, {
+      now,
+      rotationGraceMs: record.config.rotationGraceMs,
+      removalEvidence: [...record.removalEvidence.values()]
+    })
+    if (!removedEvidence || removedEvidence.relayId !== request.removeRelayId ||
+        artifactFingerprint(removedEvidence) !== request.removedHealthFingerprint ||
+        removedEvidence.expiresAt !== request.removedHealthExpiresAt) {
       return diagnostic('relay-roster', 'removed-health', 'removed-health-not-authoritative', { paused: true })
     }
-    if (now < removedHealth.expiresAt + request.rotationGraceMs) {
+    if (now < removedEvidence.expiresAt + request.rotationGraceMs) {
       return diagnostic('relay-roster', 'removed-health', 'rotation-grace-not-elapsed', { paused: true })
     }
     const replacementHealth = record.relayHealth.get(request.replacementRelayId)
@@ -492,7 +540,8 @@ export class RelayAbsenceAuthority {
         roster: record.roster,
         catalogue: record.catalogue,
         config: record.config,
-        relayHealth
+        relayHealth,
+        removalEvidence: [...record.removalEvidence.values()]
       })
     } catch (err) {
       return diagnostic('relay-roster', 'rotation-approval', reason(err), { paused: true })
@@ -561,6 +610,7 @@ export class RelayAbsenceAuthority {
       catalogue: record.catalogue,
       config: record.config,
       relayHealth: [...record.relayHealth.values()],
+      removalEvidence: [...record.removalEvidence.values()],
       requireRelayHealth: true
     })
     if (!checked.ok) return checked
@@ -569,6 +619,28 @@ export class RelayAbsenceAuthority {
         certificateFingerprint: checked.fingerprint,
         paused: true
       })
+    }
+    let activationProof
+    let successorEvidence
+    try {
+      activationProof = createRelayActivationProof(
+        checked.certificate.request,
+        checked.certificate.replacementHealth,
+        checked.certificate.approvals,
+        { now, catalogue: record.catalogue, config: record.config }
+      )
+      if (!activationProof || activationProof.ok === false) {
+        throw new Error(activationProof?.reason || 'invalid relay activation proof')
+      }
+      successorEvidence = new Map(checked.roster.relayIds.map(relayId => [
+        relayId,
+        createRotationBaselineEvidence(activationProof, relayId, {
+          now,
+          roster: checked.roster
+        })
+      ]))
+    } catch (err) {
+      return diagnostic('relay-roster', 'rotation-evidence', reason(err), { paused: true })
     }
     const before = this._stateData()
     record.roster = checked.roster
@@ -588,6 +660,7 @@ export class RelayAbsenceAuthority {
     // until active relays publish health bound to the new tuple.
     record.relayHealth = new Map()
     record.relayHealthEquivocations = new Map()
+    record.removalEvidence = successorEvidence
     trimMap(record.rotations, this.maxRetained)
     const saved = await this._commitOrRollback(before, 'rotation-apply')
     if (!saved.ok) return saved
@@ -610,7 +683,8 @@ export class RelayAbsenceAuthority {
     return {
       ...quorum,
       roster: record.roster,
-      relayBootEpoch: this.bootEpoch
+      relayBootEpoch: this.bootEpoch,
+      removalEvidence: [...record.removalEvidence.values()]
     }
   }
 
@@ -695,6 +769,8 @@ export class RelayAbsenceAuthority {
       leases: sortedEntries(record.leases),
       relayHealth: sortedEntries(record.relayHealth),
       relayHealthEquivocations: sortedEntries(record.relayHealthEquivocations),
+      removalEvidence: sortedEntries(record.removalEvidence),
+      healthIssuedAtHighWater: record.healthIssuedAtHighWater,
       issuedAbsence: sortedEntries(record.issuedAbsence),
       issuedRotation: sortedEntries(record.issuedRotation),
       certificates: sortedEntries(record.certificates),
@@ -762,10 +838,43 @@ export class RelayAbsenceAuthority {
       for (const [relayId, marker] of record.relayHealthEquivocations) {
         if (!/^[0-9a-f]{64}$/i.test(relayId) || !marker ||
             !Number.isSafeInteger(marker.relayBootEpoch) || marker.relayBootEpoch <= 0 ||
-            !Number.isSafeInteger(marker.issuedAt) || marker.issuedAt < 0) {
+            !Number.isSafeInteger(marker.issuedAt) || marker.issuedAt < 0 ||
+            (marker.evidence != null && marker.evidence.relayId !== relayId)) {
           throw new Error('bad persisted relay health equivocation')
         }
       }
+      record.removalEvidence = mapFromEntries(item.removalEvidence || [], 'removalEvidence')
+      for (const [relayId, evidence] of record.removalEvidence) {
+        const checkedEvidence = verifyRelayRemovalEvidence(evidence, {
+          now: evidence?.expiresAt || 0,
+          roster
+        })
+        if (!/^[0-9a-f]{64}$/i.test(relayId) || !checkedEvidence.ok || checkedEvidence.evidence.relayId !== relayId) {
+          throw new Error('bad persisted relay removal evidence')
+        }
+        record.removalEvidence.set(relayId, checkedEvidence.evidence)
+      }
+      for (const [relayId, marker] of record.relayHealthEquivocations) {
+        if (marker.evidence != null) {
+          const retained = record.removalEvidence.get(relayId)
+          if (!retained || artifactFingerprint(marker.evidence) !== artifactFingerprint(retained)) {
+            throw new Error('persisted equivocation evidence mismatch')
+          }
+          marker.evidence = retained
+        }
+      }
+      const persistedHealthHighWater = item.healthIssuedAtHighWater ?? -1
+      if (!Number.isSafeInteger(persistedHealthHighWater) || persistedHealthHighWater < -1) {
+        throw new Error('bad persisted relay health high-water')
+      }
+      // State version 1 snapshots created before artifact 1.2.0 have no
+      // explicit ordering high-water. Derive it from the relay's signed own
+      // statement so upgrading under a fixed/backward clock cannot replace a
+      // newer durable health artifact with an older one.
+      record.healthIssuedAtHighWater = Math.max(
+        persistedHealthHighWater,
+        record.relayHealth.get(this.relayId)?.issuedAt ?? -1
+      )
       record.issuedAbsence = mapFromEntries(item.issuedAbsence, 'issuedAbsence')
       record.issuedRotation = mapFromEntries(item.issuedRotation, 'issuedRotation')
       record.certificates = mapFromEntries(item.certificates, 'certificates')
@@ -800,10 +909,13 @@ export class RelayAbsenceAuthority {
     return now
   }
 
-  bindTableLifecycle ({ maxTables, tableActive } = {}) {
+  bindTableLifecycle ({ maxTables, tableActive, tableMember } = {}) {
     if (Number.isSafeInteger(maxTables) && maxTables > 0) this.maxTables = maxTables
     if (typeof tableActive === 'function') {
       this.tableActive = tableActive
+    }
+    if (typeof tableMember === 'function') {
+      this.tableMember = tableMember
     }
   }
 
@@ -910,6 +1022,8 @@ function newTableRecord (tableKey) {
     leases: new Map(),
     relayHealth: new Map(),
     relayHealthEquivocations: new Map(),
+    removalEvidence: new Map(),
+    healthIssuedAtHighWater: -1,
     issuedAbsence: new Map(),
     issuedRotation: new Map(),
     certificates: new Map(),
@@ -921,6 +1035,16 @@ function newTableRecord (tableKey) {
 
 function leaseStreamKey (value) {
   return [value.tableKey, value.membershipEpoch, value.playerId, value.sessionId].join(':')
+}
+
+function normalizedOptionalKey (value) {
+  if (value == null) return null
+  if (typeof value === 'string') return /^[0-9a-f]{64}$/i.test(value) ? value.toLowerCase() : null
+  if (b4a.isBuffer(value) || value instanceof Uint8Array) {
+    const bytes = b4a.from(value)
+    return bytes.byteLength === 32 ? b4a.toString(bytes, 'hex').toLowerCase() : null
+  }
+  return null
 }
 
 function leaseMatchesRequest (lease, request) {
