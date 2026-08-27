@@ -12,6 +12,7 @@
     "./shard-transport.js": "./shard-transport.js",
     "./blind-custody.js": "./blind-custody.js",
     "./custody.js": "./custody.js",
+    "./escrow.js": "./escrow.js",
     "./notify.js": "./notify.js"
   },
   "imports": {
@@ -40,6 +41,7 @@
     "shard-transport.js",
     "blind-custody.js",
     "custody.js",
+    "escrow.js",
     "notify.js",
     "README.md",
     "LICENSE"
