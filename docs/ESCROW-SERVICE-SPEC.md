@@ -1,17 +1,17 @@
 # Escrow service — gated custody of per-street key shares (SEC-2 / DRI-388, "Half B")
 
-Status: upstream port of the P2Poker app-repo draft (design signed off 2026-08-27).
+Status: proposed standard capability, under live validation on an operator fleet (three regions). Deployment-specific policy examples below are illustrative, not normative.
 Implementation: `packages/services/builtin/escrow/index.js` (relay builtin, `HIVERELAY_PLUGINS=...,escrow`),
 `packages/client/escrow.js` (player helpers, Bare-safe), `test/unit/escrow-service.test.js`.
 
 **AGENTS.md rule 7: trust-boundary work — BigDestiny review required before merge.**
 
-## Signed-off decisions (iain, 2026-08-27)
+## Deployment policy decisions (example: reference operator fleet, 2026-08-27)
 
 | Decision | Value |
 |---|---|
 | Share splitting | **XOR n-of-n accepted** — all relays must independently agree to release; a t-of-n (t<n) split was rejected because a t-subset could release without the rest. Revisit only with a larger, diversified relay set. |
-| Escrow relay set (P2Poker) | **FRA + IAD, n = 2. SYD holds no shares.** Both escrow relays must run the `escrow` builtin — recovery is n-of-n. |
+| Escrow relay set | **Operator-chosen n-of-n subset** (reference fleet: two primary regions, n = 2; a third region runs the service but holds no shares). Every share-holding relay must run the `escrow` builtin — recovery is n-of-n. |
 | Grace period | Relay `graceMs` default **10 000 ms** per lodge record (service floor stays **5 000 ms**, cap 600 000 ms). Client watchdog guidance: drive release at **~15 s** so the relay's own clock has certainly lapsed before the fetch. |
 | Half A (player-guardian PVSS) | **Deferred to real-stakes (v1.5).** Half B alone ships for v1 play-chips; the relay-collusion residual risk is documented below. Half A layers on without changing this service. |
 | Presence source | **The service's own signed heartbeats** (`hiverelay-escrow-presence-v1`), self-contained. Bridging from the poker service's presence table was rejected for v1 (couples the services). |
@@ -145,9 +145,9 @@ Pure functions + injectable rpc (`relay = async (method, params) => result` or a
 1. Relay: enable with `HIVERELAY_PLUGINS=...,escrow`. The builtin is registered
    in `packages/core/core/plugin-loader.js` (`BUILTIN_MAP.escrow`). It is
    deliberately NOT auto-added to the poker bundle: the escrow relay set is a
-   per-deployment choice (see signed-off decisions — FRA+IAD for P2Poker), so
+   per-deployment choice (see deployment policy decisions), so
    operators opt in explicitly.
-2. Fleet (P2Poker): escrow on **FRA and IAD** (n = 2); SYD holds no shares.
+2. Fleet: enable `escrow` on the operator-chosen share-holding subset (reference fleet: two primary regions, n = 2).
    Every relay in the escrow set must run it — recovery is n-of-n.
 3. Presence: apps heartbeat `announcePresence` alongside their existing poker
    presence calls (this service keeps its own signed-heartbeat clock).
