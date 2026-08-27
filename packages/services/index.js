@@ -33,6 +33,16 @@ export {
 } from './builtin/opaque-core-availability-protocol.js'
 export { ShardStoreService, ShardEngine, shardHash, normalizeShardAddress } from './builtin/shard-store/index.js'
 export {
+  EscrowService,
+  ESCROW_VERSION,
+  ESCROW_LODGE_DOMAIN,
+  ESCROW_PRESENCE_DOMAIN,
+  ESCROW_RELEASE_DOMAIN,
+  ESCROW_FETCH_DOMAIN,
+  GRACE_MS_MIN,
+  GRACE_MS_MAX
+} from './builtin/escrow/index.js'
+export {
   WITNESSLOG_DEFAULT_MAX_AGE_MS,
   WITNESSLOG_DEFAULT_MAX_CLOCK_SKEW_MS,
   WITNESSLOG_DEFAULT_MAX_TTL_MS,

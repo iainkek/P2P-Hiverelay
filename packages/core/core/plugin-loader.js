@@ -45,7 +45,14 @@ const BUILTIN_MAP = {
   'opaque-core-availability': { module: 'p2p-hiveservices/builtin/opaque-core-availability-service.js', className: 'OpaqueCoreAvailabilityService' },
   // Content-addressed blind blob store for custody shards (shard:<hash>
   // PUT/GET). M1: engine + surface. Independent — NOT part of any bundle.
-  'shard-store': { module: 'p2p-hiveservices/builtin/shard-store/index.js', className: 'ShardStoreService' }
+  'shard-store': { module: 'p2p-hiveservices/builtin/shard-store/index.js', className: 'ShardStoreService' },
+  // Gated custody of per-street key shares for the poker deal pipeline
+  // (P2Poker SEC-2 / DRI-388 "Half B" — docs/ESCROW-SERVICE-SPEC.md).
+  // Share values are opaque; release policy = participant-signature quorum +
+  // the relay's own presence clock. Deliberately NOT auto-added to the poker
+  // bundle yet — the escrow relay set (n-of-n) is chosen per deployment, so
+  // operators enable it explicitly (HIVERELAY_PLUGINS=...,escrow).
+  escrow: { module: 'p2p-hiveservices/builtin/escrow/index.js', className: 'EscrowService' }
 }
 
 // Names operators can add as services (the Services tab's "available" list).
