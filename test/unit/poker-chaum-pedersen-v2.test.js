@@ -15,6 +15,7 @@ import { makeInvalidShareVerifier } from '../../packages/services/builtin/poker/
 const TABLE_KEY = '11'.repeat(32)
 const HAND = 7
 const CARD_INDEX = 3
+const GAME_PROTOCOL_VERSION = 4
 
 function keypair () {
   const pk = b4a.alloc(32)
@@ -60,7 +61,7 @@ function fixture () {
     ts: 1,
     payload: {
       kind: 'dkg-commit',
-      protocolVersion: CARD_SHARE_PROTOCOL_VERSION,
+      protocolVersion: GAME_PROTOCOL_VERSION,
       hand: HAND,
       round: 2,
       X: b4a.toString(X, 'hex')
@@ -73,7 +74,7 @@ function fixture () {
     ts: 2,
     payload: {
       kind: 'share-precommit',
-      protocolVersion: CARD_SHARE_PROTOCOL_VERSION,
+      protocolVersion: GAME_PROTOCOL_VERSION,
       hand: HAND,
       cardIdx: CARD_INDEX,
       C1: b4a.toString(C1, 'hex'),
@@ -128,6 +129,10 @@ test('DRI-387 CP proof binds every signed card-share context dimension', t => {
 test('DRI-387 arbitration authenticates respondent, share entry, and DKG key provenance', t => {
   const { respondent, evidence } = fixture()
   const verifier = makeInvalidShareVerifier()
+  t.is(evidence.witness.context.protocolVersion, CARD_SHARE_PROTOCOL_VERSION,
+    'proof transcript keeps its substrate protocol version')
+  t.is(evidence.signedEntry.payload.protocolVersion, GAME_PROTOCOL_VERSION,
+    'signed entries independently carry the application game protocol version')
   t.alike(verifier(evidence), { verdict: 'claim-refuted', reason: 'proof-verifies' })
 
   const wrongRespondent = { ...evidence, respondent: '44'.repeat(32) }
@@ -135,6 +140,15 @@ test('DRI-387 arbitration authenticates respondent, share entry, and DKG key pro
 
   const wrongKey = { ...evidence, publisherKeyEntry: { ...evidence.publisherKeyEntry, writer: '55'.repeat(32) } }
   t.is(verifier(wrongKey).verdict, 'inconclusive', 'publisher-key entry substitution rejected')
+
+  const mismatchedKeyVersion = signEntry({
+    ...evidence.publisherKeyEntry,
+    signature: undefined,
+    payload: { ...evidence.publisherKeyEntry.payload, protocolVersion: GAME_PROTOCOL_VERSION + 1 }
+  }, respondent.sk)
+  const mismatchedVersionEvidence = { ...evidence, publisherKeyEntry: mismatchedKeyVersion }
+  t.alike(verifier(mismatchedVersionEvidence), { verdict: 'inconclusive', reason: 'key-entry-payload' },
+    'signed provenance entries must agree on one game protocol version')
 
   const badProof = { ...evidence.witness.proof, z: '00'.repeat(32) }
   const badPayload = { ...evidence.signedEntry.payload, proof: badProof }

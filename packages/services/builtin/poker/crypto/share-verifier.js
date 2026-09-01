@@ -132,8 +132,13 @@ function verifyProvenance (ae, context) {
   const shareEntry = ae.signedEntry
   if (!verifySignedEntry(shareEntry, respondent)) return { ok: false, reason: 'share-entry-signature' }
   const payload = shareEntry.payload
+  // The signed entry version belongs to the consuming game's wire protocol.
+  // context.protocolVersion independently selects this CP transcript format;
+  // requiring them to be numerically equal rejects valid evidence whenever an
+  // application advances without changing the substrate proof construction.
   if (String(shareEntry.tableKey || '').toLowerCase() !== String(ae.tableKey || '').toLowerCase() ||
-      payload?.protocolVersion !== context.protocolVersion || payload?.kind !== context.proofKind ||
+      !Number.isSafeInteger(payload?.protocolVersion) || payload.protocolVersion < 1 ||
+      payload?.kind !== context.proofKind ||
       payload?.hand !== context.hand || payload?.cardIdx !== context.cardIndex ||
       String(payload?.C1 || '').toLowerCase() !== String(ae.ciphertext || '').toLowerCase() ||
       String(payload?.D || '').toLowerCase() !== String(ae.share || '').toLowerCase() ||
@@ -149,7 +154,7 @@ function verifyProvenance (ae, context) {
   if (!verifySignedEntry(keyEntry, respondent)) return { ok: false, reason: 'key-entry-signature' }
   const keyPayload = keyEntry.payload
   if (String(keyEntry.tableKey || '').toLowerCase() !== String(ae.tableKey || '').toLowerCase() ||
-      keyPayload?.protocolVersion !== context.protocolVersion || keyPayload?.kind !== 'dkg-commit' ||
+      keyPayload?.protocolVersion !== payload.protocolVersion || keyPayload?.kind !== 'dkg-commit' ||
       keyPayload?.round !== 2 || keyPayload?.hand !== context.hand ||
       String(keyPayload?.X || '').toLowerCase() !== String(ae.witness?.Y || '').toLowerCase()) {
     return { ok: false, reason: 'key-entry-payload' }
