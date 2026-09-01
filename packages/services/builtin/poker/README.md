@@ -39,6 +39,24 @@ Concretely the relay provides:
    The relay verifies membership, signature, freshness, and a maximum 30-second
    validity window, then fans it out on `poker/presence/<tableKey>`. Presence is
    not persisted in the signed log and cannot change application state.
+7. **Quorum-certified absence facts.** Three table-approved, independently
+   operated relays retain player-signed, relay-targeted liveness leases. Two
+   distinct current-roster relays may sign one exact absence context only after
+   the signed 60-second grace boundary. The resulting certificate is a liveness
+   fact, never a fold/check/muck/refund decision. Signed short-lived health
+   statements bind relay boot epochs; a surviving 2-of-3 quorum may atomically
+   rotate an outage to an approved independent replacement. The transition
+   durably retains signed activation/removal evidence, so a replacement that
+   stops before first successor-roster health and a relay that equivocates then
+   stops remain removable without treating silence as proof. Fewer than two
+   healthy relays returns a named paused result and never lowers the threshold.
+   `getRelayAbsenceHealth` signs positive only from the runtime-owned live
+   swarm, flushed server-discovery announcement, and fresh Node health monitor;
+   callers cannot supply status, and historical discovery success expires and
+   is re-probed. Lease streams are allocated only for a current table writer;
+   authenticated RPC identity is bound when available. Catalogue operator and
+   failure-domain labels remain table-authority assertions, not independently
+   verified identities.
 
 Control changes publish on the exact service topic
 `poker/control/<tableKey>`. Consumers feature-detect `createAuthorized`,
@@ -48,6 +66,14 @@ support fixed writer lists.
 Presence consumers feature-detect `announcePresence` and `getPresence`. Its
 `cursor` is an opaque application high-water mark; the relay never interprets
 it as a poker hand, seat, action, or balance.
+
+Certified-absence consumers feature-detect `configureRelayAbsence`,
+`getRelayAbsenceHealth`, `announceLivenessLease`, `requestAbsenceAttestation`, and
+`applyRelayRotation`. Exact schemas, verifier requirements, release evidence,
+and downstream pinning steps are in
+[`docs/P2POKER-RELAY-ABSENCE-V1.md`](../../../../docs/P2POKER-RELAY-ABSENCE-V1.md).
+RPC failure, a missing response, local wall-clock opinion, or player ballots
+are never valid absence evidence.
 
 What the relay does **not** do:
 
@@ -175,6 +201,12 @@ without WS, persistence without the verifier, etc.
 - ✅ SignedLog: signature, ordering, skew, byte budget, subscriber fan-out
 - ✅ PokerApp: tables, getState, getLog, submitEntry, listTables, reaper,
      replayEntries (for persistence adapters)
+- ✅ Relay-certified absence: signed short-lived leases, restart-safe sequence
+     high-water marks and boot epochs, exact 2-of-3 certificates, signed relay
+     health, durable activation/removal evidence, approved independent roster
+     rotation and successor locks, strict versioned replay hydration, bounded
+     persisted tables/artifacts, exact downstream gameplay-context binding, and
+     redacted diagnostics
 - ✅ HTTP adapter: list, create, state, log, move
 - ✅ Arbitration: 3 poker dispute types, pluggable verifier
 - ✅ Seeding manifest: `lifetime` hint

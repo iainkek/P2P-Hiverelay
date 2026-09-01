@@ -285,6 +285,37 @@ test('RelayNode - emits started event with publicKey', async (t) => {
   await node.stop()
 })
 
+test('RelayNode - late startup failure stops services and destroys protocol references', async (t) => {
+  const storage = tmpStorage()
+  const node = new RelayNode({
+    storage,
+    enableAPI: false,
+    enableServices: true,
+    plugins: ['poker'],
+    lease: { enabled: true },
+    leaseProvider: {}
+  })
+  let poker = null
+  node.on('services-started', () => {
+    poker = node.serviceRegistry?.services.get('poker')?.provider || null
+  })
+  t.teardown(async () => {
+    try { await node.stop() } catch (_) {}
+    try { await node.store.close() } catch (_) {}
+    await rm(storage, { recursive: true, force: true })
+  })
+
+  await t.exception(node.start(), /lease\.enabled requires a payment provider/, 'a post-service startup failure is surfaced')
+  t.ok(poker, 'Poker service reached running before the injected late failure')
+  t.is(poker._reaper, null, 'rollback stops the Poker reaper')
+  t.absent(poker.absenceAuthority?.started, 'rollback stops the relay absence authority')
+  t.is(poker.node, null, 'rollback drops the relay node reference')
+  t.is(node.router, null, 'rollback stops and releases the router')
+  t.is(node.serviceProtocol, null, 'rollback destroys and releases the service protocol')
+  t.is(node.serviceRegistry, null, 'rollback stops and releases the service registry')
+  t.is(node._serviceContext, null, 'rollback drops the service context and key-bearing node reference')
+})
+
 test('RelayNode - applyMode updates mode profile config', async (t) => {
   const node = new RelayNode({ storage: tmpStorage(), enableAPI: false })
   // Default mode is 'relay-core' (the productProfile default since the

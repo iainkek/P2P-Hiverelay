@@ -295,4 +295,8 @@ export class HealthMonitor extends EventEmitter {
   getStatus () {
     return { ...this._status }
   }
+
+  isRunning () {
+    return this._interval !== null
+  }
 }

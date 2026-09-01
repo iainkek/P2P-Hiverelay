@@ -200,6 +200,34 @@ test('audit-owned diff blocks unknown development paths', async (t) => {
   t.is(report.unknown[0].path, 'stray-release-note.txt')
 })
 
+test('audit-owned diff maps the P2Poker relay absence remediation slice', (t) => {
+  const paths = [
+    'docs/P2POKER-RELAY-ABSENCE-V1.md',
+    'packages/core/core/relay-absence-authority.js',
+    'packages/core/core/relay-absence.js',
+    'packages/core/core/relay-node/bare-relay.js',
+    'packages/core/core/services/registry.js',
+    'packages/services/builtin/poker/README.md',
+    'packages/services/builtin/poker/bare.js',
+    'packages/services/builtin/poker/hand-seed.js',
+    'packages/services/builtin/poker/index.js',
+    'scripts/lib/audit-owned-diff.mjs',
+    'test/bare/index.js',
+    'test/integration/relay-absence-lifecycle.test.js',
+    'test/unit/audit-owned-diff.test.js',
+    'test/unit/relay-absence.test.js',
+    'test/unit/services.test.js'
+  ]
+  const report = buildOwnedDiffReport(paths.map(file => ` M ${file}`).join('\n'))
+
+  t.is(report.status, 'pass')
+  t.is(report.totals.changed, paths.length)
+  t.is(report.totals.unknown, 0)
+  for (const entry of report.entries) {
+    t.ok(entry.owners.some(owner => owner.id === 'p2poker-relay-absence-remediation'), entry.path)
+  }
+})
+
 test('audit-owned diff treats a clean status as pass', (t) => {
   const report = buildOwnedDiffReport('')
   t.is(report.status, 'pass')

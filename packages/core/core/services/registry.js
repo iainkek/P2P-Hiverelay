@@ -251,6 +251,22 @@ export class ServiceRegistry extends EventEmitter {
           entry.lastError = err.message || String(err)
           this.emit('service-start-error', { name, error: err.message })
           failed.push({ name, error: err.message })
+
+          // A provider may allocate resources before rejecting start(). Keep
+          // the failed entry out of dispatch and make a best-effort stop before
+          // unregistering it. Startup failure must never leave a half-started
+          // service reachable or running in the background.
+          if (entry._hasStop) {
+            try { await entry.provider.stop() } catch (stopErr) {
+              this.emit('service-stop-error', {
+                name,
+                error: stopErr?.message || String(stopErr)
+              })
+            }
+          }
+          if (entry._onProviderError && typeof entry.provider.off === 'function') {
+            entry.provider.off('error', entry._onProviderError)
+          }
         }
       } else {
         entry.status = 'running'

@@ -21,6 +21,7 @@ export { SLAService } from './builtin/sla-service.js'
 export { StorageService } from './builtin/storage-service.js'
 export { ZKService } from './builtin/zk-service.js'
 export { ArbitrationService } from './builtin/arbitration-service.js'
+export { PokerApp, RelayAbsenceAuthority } from './builtin/poker/index.js'
 export { StorageProofService } from './builtin/storage-proof-service.js'
 export { OpaqueCoreAvailabilityService } from './builtin/opaque-core-availability-service.js'
 export {

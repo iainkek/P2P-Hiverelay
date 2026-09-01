@@ -61,6 +61,8 @@
  */
 
 import { ServiceProvider } from 'p2p-hiverelay/core/services/provider.js'
+import { RelayAbsenceAuthority } from 'p2p-hiverelay/core/relay-absence-authority.js'
+import { redactRelayAbsenceResult } from 'p2p-hiverelay/core/relay-absence.js'
 import { SignedLog, REJECT } from './signed-log.js'
 import { hashControlOptions, MAX_PRESENCE_VALIDITY_MS, verifySignedLogControl } from './control-capability.js'
 
@@ -88,6 +90,8 @@ export class PokerApp extends ServiceProvider {
     this.maxPendingWriterClaims = opts.maxPendingWriterClaims || DEFAULT_MAX_PENDING_WRITER_CLAIMS
     this.writerClaimTtlMs = opts.writerClaimTtlMs || DEFAULT_WRITER_CLAIM_TTL_MS
     this._log = opts.log || (() => {})
+    this._absenceOpts = opts.relayAbsence && typeof opts.relayAbsence === 'object' ? opts.relayAbsence : {}
+    this.absenceAuthority = opts.absenceAuthority || null
 
     /** @type {Map<string, {log: SignedLog, options: object, idleAt: ?number, presence: Map}>} */
     this._tables = new Map()
@@ -103,13 +107,19 @@ export class PokerApp extends ServiceProvider {
   manifest () {
     return {
       name: 'poker',
-      version: '0.3.1',
+      version: '0.5.0',
       description: 'Card-blind signed-log substrate for turn-based games',
       capabilities: [
         'createTable', 'submitEntry', 'getLog', 'getState', 'listTables',
         'createAuthorized', 'requestWriter', 'requestWriterClaim', 'getWriterClaims',
         'grantWriter', 'revokeWriter', 'closeAuthorized',
-        'announcePresence', 'getPresence'
+        'announcePresence', 'getPresence',
+        'configureRelayAbsence', 'getRelayAbsenceHealth', 'publishRelayHealth', 'publishCurrentRelayHealth',
+        'getCurrentRelayHealth', 'observeRelayHealth',
+        'announceLivenessLease', 'requestAbsenceAttestation',
+        'getAbsenceAttestation', 'retainAbsenceCertificate', 'getAbsenceCertificate',
+        'getRelayRoster', 'getRelayAbsenceDiagnostics',
+        'approveRelayRotation', 'applyRelayRotation'
       ]
     }
   }
@@ -120,6 +130,25 @@ export class PokerApp extends ServiceProvider {
    */
   async start (context = {}) {
     this.node = context.node || null
+    const relayKeyPair = this.node?.keyPair || this.node?.swarm?.keyPair || this._absenceOpts.keyPair || null
+    if (!this.absenceAuthority && relayKeyPair) {
+      this.absenceAuthority = new RelayAbsenceAuthority({
+        ...this._absenceOpts,
+        keyPair: relayKeyPair,
+        maxTables: this.maxTables,
+        tableActive: tableKey => this._tables.has(tableKey),
+        tableMember: (tableKey, playerId) => this._isTableWriter(tableKey, playerId),
+        log: this._log
+      })
+    }
+    if (this.absenceAuthority?.bindTableLifecycle) {
+      this.absenceAuthority.bindTableLifecycle({
+        maxTables: this.maxTables,
+        tableActive: tableKey => this._tables.has(tableKey),
+        tableMember: (tableKey, playerId) => this._isTableWriter(tableKey, playerId)
+      })
+    }
+    if (this.absenceAuthority && !this.absenceAuthority.started) await this.absenceAuthority.start(context)
     this._reaper = setInterval(() => this._reap(), this.reaperIntervalMs)
     // unref so the reaper doesn't keep the process alive in tests.
     if (this._reaper.unref) this._reaper.unref()
@@ -130,9 +159,20 @@ export class PokerApp extends ServiceProvider {
       clearInterval(this._reaper)
       this._reaper = null
     }
-    this._tables.clear()
-    this._closedTables.clear()
-    this.node = null
+    const authority = this.absenceAuthority
+    let stopError = null
+    try {
+      if (authority && authority.started) await authority.stop()
+    } catch (err) {
+      stopError = err
+    } finally {
+      if (authority) authority._context = null
+      this.absenceAuthority = null
+      this._tables.clear()
+      this._closedTables.clear()
+      this.node = null
+    }
+    if (stopError) throw stopError
   }
 
   // ─── Public API ───────────────────────────────────────────────────────────
@@ -335,6 +375,94 @@ export class PokerApp extends ServiceProvider {
     return { ok: true, tableKey: record.log.tableKey, now, presence: [...record.presence.values()] }
   }
 
+  // ─── Relay-certified absence authority ──────────────────────────────────
+
+  async configureRelayAbsence (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.configure(stripInjectedClock(args))
+  }
+
+  async getRelayAbsenceHealth (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.createHealth(stripInjectedClock(args))
+  }
+
+  async publishRelayHealth (args) {
+    return this.getRelayAbsenceHealth(args)
+  }
+
+  async publishCurrentRelayHealth (args) {
+    return this.publishRelayHealth(args)
+  }
+
+  async getCurrentRelayHealth (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.getCurrentHealth(stripInjectedClock(args))
+  }
+
+  async observeRelayHealth (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.observeHealth(stripInjectedClock(args))
+  }
+
+  async announceLivenessLease (args, context) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.acceptLease(withTransportCaller(args, context))
+  }
+
+  async requestAbsenceAttestation (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.issueAbsenceAttestation(stripInjectedClock(args))
+  }
+
+  async getAbsenceAttestation (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.getAbsenceAttestation(stripInjectedClock(args))
+  }
+
+  async retainAbsenceCertificate (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.retainAbsenceCertificate(stripInjectedClock(args))
+  }
+
+  async getAbsenceCertificate (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.getAbsenceCertificate(stripInjectedClock(args))
+  }
+
+  async getRelayRoster (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.rosterStatus(stripInjectedClock(args))
+  }
+
+  async getRelayAbsenceDiagnostics (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.diagnostics(stripInjectedClock(args))
+  }
+
+  async approveRelayRotation (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.approveRotation(stripInjectedClock(args))
+  }
+
+  async applyRelayRotation (args) {
+    const authority = this._relayAbsence()
+    if (!authority.ok) return authority
+    return authority.value.applyRotation(stripInjectedClock(args))
+  }
+
   closeAuthorized (args) {
     if (!args || typeof args !== 'object') return { ok: false, reason: 'bad-control' }
     const record = this._get(args.tableKey)
@@ -513,6 +641,23 @@ export class PokerApp extends ServiceProvider {
     return this._tables.get(tableKey.toLowerCase()) || null
   }
 
+  _relayAbsence () {
+    if (this.absenceAuthority && this.absenceAuthority.started) return { ok: true, value: this.absenceAuthority }
+    return redactRelayAbsenceResult({
+      ok: false,
+      paused: true,
+      route: 'relay-absence',
+      stage: 'startup',
+      reason: 'relay-absence-unavailable'
+    })
+  }
+
+  _isTableWriter (tableKey, playerId) {
+    if (typeof tableKey !== 'string' || typeof playerId !== 'string') return false
+    const record = this._tables.get(tableKey.toLowerCase())
+    return record?.log?.writers?.has(playerId.toLowerCase()) === true
+  }
+
   /**
    * Public descriptor returned from createTable — same shape as listTables
    * entries plus the (opaque) options.
@@ -663,6 +808,21 @@ function normalizeWriterClaim (claim) {
   })
 }
 
+function stripInjectedClock (args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args
+  const safe = { ...args }
+  delete safe.now
+  return safe
+}
+
+function withTransportCaller (args, context) {
+  const safe = stripInjectedClock(args)
+  if (!safe || typeof safe !== 'object' || Array.isArray(safe)) return safe
+  delete safe.callerPubkey
+  if (context?.remotePubkey != null) safe.callerPubkey = context.remotePubkey
+  return safe
+}
+
 function createFailureReason (err) {
   const message = err && err.message ? err.message : ''
   if (message.includes('already exists')) return 'table-exists'
@@ -681,6 +841,8 @@ function deepFreeze (o) {
 
 export { REJECT }
 export { SignedLog } from './signed-log.js'
+export { RelayAbsenceAuthority } from 'p2p-hiverelay/core/relay-absence-authority.js'
+export * from 'p2p-hiverelay/core/relay-absence.js'
 export {
   CONTROL_CLOCK_SKEW_MS,
   MAX_CONTROL_VALIDITY_MS,

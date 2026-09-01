@@ -83,6 +83,8 @@ import { Federation } from '../federation.js'
 // Minimal HTTP surface — bare-http1
 import { BareHttpServer } from './bare-http-server.js'
 
+const RELAY_ABSENCE_DISCOVERY_PROBE_MAX_AGE_MS = 10_000
+
 // Simple log helper — Bare has no pino, use plain console.
 // Bare doesn't expose `process` as a global; guard env lookup.
 const env = (typeof globalThis.process !== 'undefined' && globalThis.process.env) ||
@@ -93,6 +95,15 @@ function identityTempPath (keyPath) {
   const suffix = b4a.alloc(8)
   sodium.randombytes_buf(suffix)
   return keyPath + '.tmp-' + Date.now() + '-' + b4a.toString(suffix, 'hex')
+}
+
+function relayAbsenceHealth (positive, reason, checkedAt) {
+  return Object.freeze({
+    healthy: positive === true,
+    discoveryCapable: positive === true,
+    reason,
+    checkedAt
+  })
 }
 
 const log = {
@@ -133,9 +144,15 @@ export class BareRelay extends EventEmitter {
     this._seedProtocol = null
     this._circuitRelay = null
     this._proofOfRelay = null
+    this.serviceRegistry = null
+    this._serviceProtocol = null
+    this._serviceContext = null
     this._discovery = null
     this._epochDiscoveryTimer = null
     this._epochDiscoveryTopics = new Map()
+    this._relayDiscoveryFlushed = false
+    this._relayDiscoveryFlushedAt = 0
+    this._relayAbsenceStopping = false
     this.federation = null
     // BareRelay has no operator TUI for the review queue; we still expose
     // the same `_pendingRequests` map for symmetry with RelayNode so any
@@ -170,8 +187,80 @@ export class BareRelay extends EventEmitter {
   // work identically on both runtimes.
   get keyPair () { return this.swarm ? this.swarm.keyPair : null }
 
+  /** Bare-runtime equivalent of RelayNode.getRelayAbsenceHealth(). */
+  async getRelayAbsenceHealth () {
+    const now = Date.now()
+    if (!this.running || this._relayAbsenceStopping) return relayAbsenceHealth(false, 'relay-not-running', now)
+    if (!this.swarm || this.swarm.destroyed === true) return relayAbsenceHealth(false, 'swarm-unavailable', now)
+    if (!this._hasRelayServerAnnouncement()) {
+      this._relayDiscoveryFlushed = false
+      this._relayDiscoveryFlushedAt = 0
+      return relayAbsenceHealth(false, 'discovery-announce-not-joined', now)
+    }
+    const discoveryProbeFresh = this._relayDiscoveryFlushed &&
+      Number.isSafeInteger(this._relayDiscoveryFlushedAt) &&
+      this._relayDiscoveryFlushedAt > 0 &&
+      this._relayDiscoveryFlushedAt <= now &&
+      now - this._relayDiscoveryFlushedAt <= RELAY_ABSENCE_DISCOVERY_PROBE_MAX_AGE_MS
+    if (!discoveryProbeFresh) {
+      this._relayDiscoveryFlushed = (await this._flushRelayDiscovery()) && this._hasRelayServerAnnouncement()
+      this._relayDiscoveryFlushedAt = this._relayDiscoveryFlushed ? Date.now() : 0
+    }
+    if (!this.running || this._relayAbsenceStopping) {
+      this._relayDiscoveryFlushed = false
+      this._relayDiscoveryFlushedAt = 0
+      return relayAbsenceHealth(false, 'relay-not-running', now)
+    }
+    if (!this.swarm || this.swarm.destroyed === true) {
+      this._relayDiscoveryFlushed = false
+      this._relayDiscoveryFlushedAt = 0
+      return relayAbsenceHealth(false, 'swarm-unavailable', now)
+    }
+    if (!this._relayDiscoveryFlushed) return relayAbsenceHealth(false, 'discovery-announce-not-flushed', now)
+    return relayAbsenceHealth(true, 'ok', now)
+  }
+
+  _hasRelayServerAnnouncement () {
+    if (this._discovery && this._discovery.destroyed !== true) return true
+    for (const handle of this._epochDiscoveryTopics.values()) {
+      if (handle && handle.destroyed !== true) return true
+    }
+    return false
+  }
+
+  async _flushRelayDiscovery () {
+    if (!this.swarm || typeof this.swarm.flush !== 'function') return false
+    let timer
+    try {
+      return await Promise.race([
+        this.swarm.flush().then(() => true).catch(() => false),
+        new Promise(resolve => {
+          timer = setTimeout(() => resolve(false), 2000)
+          if (timer.unref) timer.unref()
+        })
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
   async start () {
     if (this.running) throw new Error('already running')
+    try {
+      return await this._startUnsafe()
+    } catch (err) {
+      try { await this.stop() } catch (rollbackErr) {
+        log.error('BareRelay startup rollback failed:', rollbackErr?.message || rollbackErr)
+      }
+      throw err
+    }
+  }
+
+  async _startUnsafe () {
+    if (this.running) throw new Error('already running')
+    this._relayDiscoveryFlushed = false
+    this._relayDiscoveryFlushedAt = 0
+    this._relayAbsenceStopping = false
 
     log.info('BareRelay starting…')
     log.info('  storage:', this.config.storage)
@@ -243,18 +332,14 @@ export class BareRelay extends EventEmitter {
     //
     // We dynamic-import each builtin from p2p-hiveservices so that:
     //   - operators who only install Core get a clean "no services" mode
-    //   - Compute and AI builtins, which need Node-only deps (vm / dns), are
-    //     simply not in the list below
+    //   - builtins that need Node-only deps (crypto / vm / dns) are simply not
+    //     in the list below
     if (this.config.enableServices !== false) {
       this.serviceRegistry = new ServiceRegistry()
       const bareSafeServices = [
         { name: 'identity', module: 'p2p-hiveservices/builtin/identity-service.js', className: 'IdentityService', opts: { keyPair: this.swarm.keyPair } },
         { name: 'storage', module: 'p2p-hiveservices/builtin/storage-service.js', className: 'StorageService', opts: { store: this.store } },
-        { name: 'schema', module: 'p2p-hiveservices/builtin/schema-service.js', className: 'SchemaService' },
-        { name: 'sla', module: 'p2p-hiveservices/builtin/sla-service.js', className: 'SLAService', opts: { maxContracts: 1000 } },
-        { name: 'arbitration', module: 'p2p-hiveservices/builtin/arbitration-service.js', className: 'ArbitrationService' },
-        { name: 'zk', module: 'p2p-hiveservices/builtin/zk-service.js', className: 'ZKService' },
-        { name: 'vrf', module: 'p2p-hiveservices/builtin/vrf-service.js', className: 'VRFService', opts: { keyPair: this.swarm.keyPair, beacon: this.config.vrfBeacon } }
+        { name: 'schema', module: 'p2p-hiveservices/builtin/schema-service.js', className: 'SchemaService' }
       ]
 
       // Poker is an APP-level service (card-blind signed-log substrate for
@@ -270,7 +355,7 @@ export class BareRelay extends EventEmitter {
       const pokerSelected = (Array.isArray(appServices) && appServices.includes('poker')) ||
         env.HIVERELAY_POKER === '1'
       if (pokerSelected) {
-        bareSafeServices.push({ name: 'poker', module: 'p2p-hiveservices/builtin/poker/index.js', className: 'PokerApp' })
+        bareSafeServices.push({ name: 'poker', module: 'p2p-hiveservices/builtin/poker/bare.js', className: 'PokerApp' })
       }
 
       const outboxLogSelected = (Array.isArray(appServices) && appServices.includes('outboxlog')) ||
@@ -299,33 +384,50 @@ export class BareRelay extends EventEmitter {
         })
       }
 
-      let registered = 0
+      const loadFailures = []
       let servicesPackageMissing = false
       for (const spec of bareSafeServices) {
         try {
           const mod = await import(spec.module)
           const Ctor = mod[spec.className]
           if (!Ctor) {
-            log.warn('  service skipped (missing export):', spec.name)
+            loadFailures.push({ name: spec.name, error: 'missing export ' + spec.className })
             continue
           }
           const provider = new Ctor(spec.opts || {})
           this.serviceRegistry.register(provider)
-          if (typeof provider.start === 'function') await provider.start({ node: this, store: this.store })
-          registered++
         } catch (err) {
           // First-time MODULE_NOT_FOUND on the whole package → skip rest quietly.
           if (err.code === 'ERR_MODULE_NOT_FOUND' && err.message.includes('p2p-hiveservices')) {
             servicesPackageMissing = true
             break
           }
-          log.warn('  service start failed:', spec.name, '-', err.message)
+          loadFailures.push({ name: spec.name, error: err?.message || String(err) })
         }
       }
 
       if (servicesPackageMissing) {
+        await this.serviceRegistry.stopAll()
+        this.serviceRegistry = null
         log.info('  services: p2p-hiveservices not installed — running Core-only')
       } else {
+        // The registry owns lifecycle and dispatch state on Bare exactly as it
+        // does on Node. In particular, Poker must be marked running before RPC
+        // can reach it, and it receives the configured storage path used by the
+        // default relay-absence persistence adapter.
+        this._serviceContext = { node: this, store: this.store, config: this.config }
+        const startupResult = await this.serviceRegistry.startAll(this._serviceContext)
+        const failures = loadFailures.concat(startupResult.failed)
+        if (failures.length > 0 && this.config.servicesFailOpen !== true) {
+          const names = failures.map(failure => failure.name).join(', ')
+          const error = new Error('SERVICE_START_FAILED: ' + names)
+          await this.stop()
+          throw error
+        }
+        for (const failure of failures) {
+          log.warn('  service unavailable:', failure.name, '-', failure.error)
+        }
+
         // ServiceProtocol signature is (registry, opts)
         // Secure-by-default: anonymous swarm peers cannot reach
         // authenticated-user/relay-admin routes. Operators opt into an open
@@ -335,7 +437,7 @@ export class BareRelay extends EventEmitter {
           rateLimitMax: this.config && this.config.serviceRateLimitMax,
           rateLimitWindow: this.config && this.config.serviceRateLimitWindow
         })
-        log.info('  services:', registered, 'registered')
+        log.info('  services:', startupResult.started.length, 'running')
       }
     }
 
@@ -350,6 +452,7 @@ export class BareRelay extends EventEmitter {
         log.info('  http: http://127.0.0.1:' + port + '/status')
       } catch (err) {
         log.warn('  http start failed (continuing without):', err.message)
+        try { await this.httpServer.stop() } catch (_) {}
         this.httpServer = null
       }
     }
@@ -395,13 +498,8 @@ export class BareRelay extends EventEmitter {
     }
 
     // Bound flush — don't hang indefinitely if no peers
-    await Promise.race([
-      this.swarm.flush().catch(() => {}),
-      new Promise(resolve => {
-        const t = setTimeout(resolve, 2000)
-        if (t.unref) t.unref()
-      })
-    ])
+    this._relayDiscoveryFlushed = (await this._flushRelayDiscovery()) && this._hasRelayServerAnnouncement()
+    this._relayDiscoveryFlushedAt = this._relayDiscoveryFlushed ? Date.now() : 0
 
     // 9. Replay any previously-seeded apps from the registry
     if (this.config.enableSeeding) {
@@ -422,7 +520,15 @@ export class BareRelay extends EventEmitter {
   }
 
   async stop () {
-    if (!this.running) return
+    if (!this.running && !this.store && !this.swarm && !this.serviceRegistry && !this._serviceProtocol &&
+        !this._seedProtocol && !this._circuitRelay && !this._proofOfRelay && !this.relay && !this.seeder &&
+        !this.appRegistry && !this.appLifecycle && !this.federation && !this.httpServer && !this.swarmFirewall &&
+        !this._serviceContext && this.connections.size === 0 && this._pendingRequests.size === 0 &&
+        !this._discovery && !this._regionDiscovery && !this._foundationDiscovery &&
+        !this._epochDiscoveryTimer && this._epochDiscoveryTopics.size === 0) return
+    this._relayAbsenceStopping = true
+    this._relayDiscoveryFlushed = false
+    this._relayDiscoveryFlushedAt = 0
     log.info('BareRelay stopping…')
 
     if (this._epochDiscoveryTimer) { clearInterval(this._epochDiscoveryTimer); this._epochDiscoveryTimer = null }
@@ -432,15 +538,24 @@ export class BareRelay extends EventEmitter {
     if (this._foundationDiscovery) { try { await this._foundationDiscovery.destroy() } catch (_) {} this._foundationDiscovery = null }
     if (this.federation) { try { await this.federation.stop() } catch (_) {} this.federation = null }
     if (this.httpServer) { try { await this.httpServer.stop() } catch (_) {} this.httpServer = null }
-    if (this.serviceRegistry) { try { await this.serviceRegistry.stopAll() } catch (_) {} }
-    if (this.relay) { try { await this.relay.stop() } catch (_) {} }
-    if (this.seeder) { try { await this.seeder.stop() } catch (_) {} }
-    if (this.swarm) { try { await this.swarm.destroy() } catch (_) {} }
+    if (this._serviceProtocol) { try { this._serviceProtocol.destroy() } catch (_) {} this._serviceProtocol = null }
+    if (this.serviceRegistry) { try { await this.serviceRegistry.stopAll() } catch (_) {} this.serviceRegistry = null }
+    this._serviceContext = null
+    if (this._seedProtocol) { try { this._seedProtocol.destroy() } catch (_) {} this._seedProtocol = null }
+    if (this._circuitRelay) { try { this._circuitRelay.destroy() } catch (_) {} this._circuitRelay = null }
+    if (this._proofOfRelay) { try { this._proofOfRelay.destroy() } catch (_) {} this._proofOfRelay = null }
+    if (this.relay) { try { await this.relay.stop() } catch (_) {} this.relay = null }
+    if (this.seeder) { try { await this.seeder.stop() } catch (_) {} this.seeder = null }
+    if (this.swarm) { try { await this.swarm.destroy() } catch (_) {} this.swarm = null }
     if (this.swarmFirewall) { try { this.swarmFirewall.destroy() } catch (_) {} this.swarmFirewall = null }
-    if (this.appRegistry) { try { await this.appRegistry.save() } catch (_) {} }
-    if (this.store) { try { await this.store.close() } catch (_) {} }
+    if (this.appRegistry) { try { await this.appRegistry.save() } catch (_) {} this.appRegistry = null }
+    if (this.store) { try { await this.store.close() } catch (_) {} this.store = null }
 
+    this.appLifecycle = null
+    this.connections.clear()
+    this._pendingRequests.clear()
     this.running = false
+    this.startedAt = null
     this.emit('stopped')
     log.info('BareRelay stopped.')
   }
@@ -489,7 +604,10 @@ export class BareRelay extends EventEmitter {
       if (this._seedProtocol) this._seedProtocol.attach(conn, info)
       if (this._circuitRelay) this._circuitRelay.attach(conn, info)
       if (this._proofOfRelay) this._proofOfRelay.attach(conn, info)
-      if (this._serviceProtocol) this._serviceProtocol.attach(conn, info)
+      // ServiceProtocol keys channels, roles, rate buckets, and requests by a
+      // normalized peer identity. Protocols that consume Hyperswarm metadata
+      // still receive the full info object above.
+      if (this._serviceProtocol && remoteHex !== 'anon') this._serviceProtocol.attach(conn, remoteHex)
     } catch (err) {
       log.warn('  protocol attach error:', err.message)
     }
