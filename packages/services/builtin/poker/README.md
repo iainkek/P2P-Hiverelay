@@ -164,8 +164,22 @@ const ws = new PokerWsAdapter({ pokerApp: poker, server: httpServer })
 ws.start()
 
 // Slashing-grade share validation in the arbitration service.
-arbitrationService.setAppEvidenceVerifier('poker/invalid-share', makeInvalidShareVerifier())
+arbitrationService.setAppEvidenceVerifier(
+  'poker/invalid-share',
+  makeInvalidShareVerifier({ gameEntryProtocolVersion: 4 })
+)
 ```
+
+Container operators can register the same verifier during normal service
+startup with
+
+```sh
+HIVERELAY_POKER_INVALID_SHARE_GAME_PROTOCOL_VERSION=4
+```
+
+The value is an operator pin for signed game entries. It does not change the
+independently versioned Chaum-Pedersen transcript and cannot be supplied or
+overridden by dispute evidence.
 
 The substrate is opt-in: relays that don't instantiate `PokerApp` are
 unaffected. Each layer above PokerApp is also opt-in — you can ship HTTP

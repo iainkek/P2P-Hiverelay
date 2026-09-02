@@ -69,6 +69,7 @@
 import crypto from 'crypto'
 import { ServiceProvider } from 'p2p-hiverelay/core/services/provider.js'
 import { quantizeWeights } from './vrf/sortition.js'
+import { makeInvalidShareVerifier } from './poker/crypto/share-verifier.js'
 
 const MIN_ARBITRATOR_SCORE = 100
 const MIN_ARBITRATOR_RELIABILITY = 0.95
@@ -144,6 +145,16 @@ export class ArbitrationService extends ServiceProvider {
     // Node config may carry arbitration.panel; constructor opts win over it.
     const nodePanel = this.config.arbitration?.panel || this.config.arbitrationPanel || null
     this.panelConfig = this._resolvePanelConfig(nodePanel, this._panelOpts)
+    const gameEntryProtocolVersion = this.config.arbitration?.pokerInvalidShareGameProtocolVersion
+    if (gameEntryProtocolVersion != null) {
+      if (!Number.isSafeInteger(gameEntryProtocolVersion) || gameEntryProtocolVersion < 1) {
+        throw new Error('ARBITRATION_BAD_POKER_GAME_PROTOCOL_VERSION')
+      }
+      this.setAppEvidenceVerifier('poker/invalid-share', makeInvalidShareVerifier({ gameEntryProtocolVersion }))
+      this.pokerInvalidShareGameProtocolVersion = gameEntryProtocolVersion
+    } else {
+      this.pokerInvalidShareGameProtocolVersion = null
+    }
   }
 
   async stop () {

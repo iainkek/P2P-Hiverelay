@@ -160,3 +160,33 @@ test('DRI-387 arbitration authenticates respondent, share entry, and DKG key pro
   }
   t.is(verifier(signedBadEvidence).verdict, 'claim-supported', 'respondent-signed invalid proof supports the claim')
 })
+
+test('DRI-437 operator pin accepts v4 and refuses internally consistent historical entries', t => {
+  const { respondent, evidence } = fixture()
+  const pinned = makeInvalidShareVerifier({ gameEntryProtocolVersion: GAME_PROTOCOL_VERSION })
+  t.alike(pinned(evidence), { verdict: 'claim-refuted', reason: 'proof-verifies' })
+
+  const historicalKeyEntry = signEntry({
+    ...evidence.publisherKeyEntry,
+    signature: undefined,
+    payload: { ...evidence.publisherKeyEntry.payload, protocolVersion: GAME_PROTOCOL_VERSION - 1 }
+  }, respondent.sk)
+  const historicalShareEntry = signEntry({
+    ...evidence.signedEntry,
+    signature: undefined,
+    payload: { ...evidence.signedEntry.payload, protocolVersion: GAME_PROTOCOL_VERSION - 1 }
+  }, respondent.sk)
+  const historical = {
+    ...evidence,
+    gameEntryProtocolVersion: GAME_PROTOCOL_VERSION - 1,
+    signedEntry: historicalShareEntry,
+    publisherKeyEntry: historicalKeyEntry
+  }
+  t.alike(pinned(historical), { verdict: 'inconclusive', reason: 'share-entry-payload' },
+    'claimant-supplied version cannot override the operator pin')
+  t.alike(makeInvalidShareVerifier()(historical), { verdict: 'claim-refuted', reason: 'proof-verifies' },
+    'unconfigured generic verifier retains DRI-387 compatibility behavior')
+  for (const value of [0, -1, 1.5, '4', null]) {
+    t.exception.all(() => makeInvalidShareVerifier({ gameEntryProtocolVersion: value }), /INVALID_GAME_ENTRY_PROTOCOL_VERSION/)
+  }
+})

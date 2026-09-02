@@ -53,6 +53,22 @@ test('ArbitrationService - manifest', async (t) => {
   t.ok(m.capabilities.includes('evidence'))
 })
 
+test('ArbitrationService - operator-pinned poker verifier is registered at startup', async (t) => {
+  const svc = new ArbitrationService()
+  await svc.start({
+    node: mockNode(),
+    config: { arbitration: { pokerInvalidShareGameProtocolVersion: 4 } }
+  })
+  t.is(svc.pokerInvalidShareGameProtocolVersion, 4)
+  t.is(typeof svc._appEvidenceVerifiers?.['poker/invalid-share'], 'function')
+
+  const invalid = new ArbitrationService()
+  await t.exception(() => invalid.start({
+    node: mockNode(),
+    config: { arbitration: { pokerInvalidShareGameProtocolVersion: 0 } }
+  }), /ARBITRATION_BAD_POKER_GAME_PROTOCOL_VERSION/)
+})
+
 test('ArbitrationService - submit dispute', async (t) => {
   const { svc } = createService()
   const d = await svc.submit({
