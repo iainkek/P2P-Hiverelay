@@ -114,6 +114,30 @@ export function applyServicesEnv (cliOverrides = {}, env = {}) {
 }
 
 /**
+ * Pin the application wire version accepted by the poker invalid-share
+ * arbitration verifier. This is deliberately operator configuration rather
+ * than evidence input: a claimant must never choose which historical wire
+ * protocol the relay adjudicates.
+ */
+export function applyPokerArbitrationEnv (cliOverrides = {}, env = {}) {
+  const raw = env.HIVERELAY_POKER_INVALID_SHARE_GAME_PROTOCOL_VERSION
+  if (raw == null || String(raw).trim() === '') return cliOverrides
+  const normalized = String(raw).trim()
+  if (!/^[1-9][0-9]*$/.test(normalized)) {
+    throw new Error('Invalid HIVERELAY_POKER_INVALID_SHARE_GAME_PROTOCOL_VERSION: expected a positive safe integer')
+  }
+  const version = Number(normalized)
+  if (!Number.isSafeInteger(version)) {
+    throw new Error('Invalid HIVERELAY_POKER_INVALID_SHARE_GAME_PROTOCOL_VERSION: expected a positive safe integer')
+  }
+  if (!cliOverrides.arbitration || typeof cliOverrides.arbitration !== 'object') {
+    cliOverrides.arbitration = {}
+  }
+  cliOverrides.arbitration.pokerInvalidShareGameProtocolVersion = version
+  return cliOverrides
+}
+
+/**
  * Load config: defaults < config.json < CLI overrides
  */
 export function loadConfig (cliOverrides = {}) {

@@ -65,11 +65,19 @@ import {
  * Build a verifier function suitable for
  * `arbitration.setAppEvidenceVerifier('poker/invalid-share', fn)`.
  *
- * @param {object} [opts] Reserved for future extensions (curve override,
- *   transcript domain, etc.).
+ * @param {object} [opts]
+ * @param {number} [opts.gameEntryProtocolVersion] Optional operator-pinned
+ *   application wire version. The Chaum-Pedersen transcript version remains
+ *   independently bound by witness.context.protocolVersion.
  * @returns {(ae: object) => { verdict: string, reason: string }}
  */
 export function makeInvalidShareVerifier (_opts = {}) {
+  const hasPinnedGameVersion = Object.prototype.hasOwnProperty.call(_opts, 'gameEntryProtocolVersion')
+  if (hasPinnedGameVersion &&
+      (!Number.isSafeInteger(_opts.gameEntryProtocolVersion) || _opts.gameEntryProtocolVersion < 1)) {
+    throw new TypeError('INVALID_GAME_ENTRY_PROTOCOL_VERSION')
+  }
+  const gameEntryProtocolVersion = hasPinnedGameVersion ? _opts.gameEntryProtocolVersion : null
   return function verifyInvalidShareEvidence (ae) {
     // Defensive decode. Each `hexBuf` call returns null on bad input;
     // we collect failures and short-circuit to inconclusive.
@@ -106,7 +114,7 @@ export function makeInvalidShareVerifier (_opts = {}) {
     // Bind the accusation and public key to entries actually signed by the
     // respondent. Without these checks a claimant can substitute an arbitrary
     // writer/key/proof tuple and make a valid share appear invalid.
-    const provenance = verifyProvenance(ae, context)
+    const provenance = verifyProvenance(ae, context, gameEntryProtocolVersion)
     if (!provenance.ok) return { verdict: 'inconclusive', reason: provenance.reason }
 
     const r = verifyShareEquality({ G, Y, C1, D, A, B, z, context })
@@ -122,7 +130,7 @@ export function makeInvalidShareVerifier (_opts = {}) {
   }
 }
 
-function verifyProvenance (ae, context) {
+function verifyProvenance (ae, context, gameEntryProtocolVersion = null) {
   if (!isHex64(ae && ae.respondent)) return { ok: false, reason: 'respondent-missing' }
   const respondent = ae.respondent.toLowerCase()
   if (b4a.toString(context.writer, 'hex') !== respondent) return { ok: false, reason: 'context-writer-mismatch' }
@@ -136,8 +144,10 @@ function verifyProvenance (ae, context) {
   // context.protocolVersion independently selects this CP transcript format;
   // requiring them to be numerically equal rejects valid evidence whenever an
   // application advances without changing the substrate proof construction.
+  const payloadVersion = payload?.protocolVersion
   if (String(shareEntry.tableKey || '').toLowerCase() !== String(ae.tableKey || '').toLowerCase() ||
-      !Number.isSafeInteger(payload?.protocolVersion) || payload.protocolVersion < 1 ||
+      !Number.isSafeInteger(payloadVersion) || payloadVersion < 1 ||
+      (gameEntryProtocolVersion !== null && payloadVersion !== gameEntryProtocolVersion) ||
       payload?.kind !== context.proofKind ||
       payload?.hand !== context.hand || payload?.cardIdx !== context.cardIndex ||
       String(payload?.C1 || '').toLowerCase() !== String(ae.ciphertext || '').toLowerCase() ||
@@ -154,7 +164,7 @@ function verifyProvenance (ae, context) {
   if (!verifySignedEntry(keyEntry, respondent)) return { ok: false, reason: 'key-entry-signature' }
   const keyPayload = keyEntry.payload
   if (String(keyEntry.tableKey || '').toLowerCase() !== String(ae.tableKey || '').toLowerCase() ||
-      keyPayload?.protocolVersion !== payload.protocolVersion || keyPayload?.kind !== 'dkg-commit' ||
+      keyPayload?.protocolVersion !== payloadVersion || keyPayload?.kind !== 'dkg-commit' ||
       keyPayload?.round !== 2 || keyPayload?.hand !== context.hand ||
       String(keyPayload?.X || '').toLowerCase() !== String(ae.witness?.Y || '').toLowerCase()) {
     return { ok: false, reason: 'key-entry-payload' }
